@@ -7,11 +7,40 @@
 # constructs (backslash continuations, if/then/fi, early "exit 0" to skip
 # the rest) -- so the actual test logic lives here instead, as one real
 # script.
-set -euo pipefail
+set -uo pipefail
 
 APK_PATH="$1"
 FIXTURE_HOST="10.0.2.2:8123"
 TAG="WuxiaExtract"
+
+# Polls `adb logcat -d` (not -g, since the buffer already holds everything
+# logged since the last `adb logcat -c`) for $2 up to $1 seconds, 2s between
+# tries. This emulator is slow (software-rendered, software-virtualized,
+# a handful of vCPUs) and how slow varies run to run, so polling up to a
+# generous ceiling is far more robust than a single fixed sleep -- it
+# returns as soon as the pattern shows up instead of always waiting the
+# full ceiling.
+wait_for_log() {
+  local timeout_s="$1" pattern="$2" waited=0
+  while (( waited < timeout_s )); do
+    if adb logcat -d -s "$TAG:*" 2>/dev/null | grep -q "$pattern"; then
+      return 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  return 1
+}
+
+dump_diagnostics() {
+  echo "::group::Diagnostics: is the app's process even alive, and did it crash?"
+  adb shell pidof com.supermidget.wuxiareader || echo "(no matching process -- the app isn't running)"
+  adb logcat -d 2>/dev/null | grep -iE "FATAL EXCEPTION|AndroidRuntime|Process com.supermidget.wuxiareader" | tail -60 || true
+  echo "::endgroup::"
+  echo "::group::Full $TAG log captured so far"
+  adb logcat -d -s "$TAG:*" || true
+  echo "::endgroup::"
+}
 
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
@@ -19,8 +48,13 @@ adb install -r "$APK_PATH"
 
 echo "::group::Cold-start share of chapter1 (autoplay)"
 adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "http://$FIXTURE_HOST/chapter1.html" -n com.supermidget.wuxiareader/.MainActivity
-sleep 15
-adb logcat -d -s "$TAG:*" || true
+if wait_for_log 90 "LOAD_OK http://$FIXTURE_HOST/chapter1.html"; then
+  echo "chapter1 extracted successfully; proceeding."
+else
+  echo "chapter1 never finished extracting within 90s even with the screen on -- this is a setup/environment problem (cold app start, network, or a crash), not something the screen-off fix could affect either way."
+  dump_diagnostics
+  exit 1
+fi
 echo "::endgroup::"
 
 adb logcat -c
@@ -30,8 +64,11 @@ sleep 1
 adb shell dumpsys power | grep -i mWakefulness || true
 echo "::endgroup::"
 
-echo "Waiting for chapter1's (short) TTS to finish and auto-advance to fetch chapter2, entirely with the screen off..."
-sleep 25
+echo "Waiting (up to 60s) for chapter1's (short) TTS to finish and auto-advance to fetch chapter2, entirely with the screen off..."
+SCREEN_OFF_RESULT=1
+if wait_for_log 60 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
+  SCREEN_OFF_RESULT=0
+fi
 
 adb logcat -d -s "$TAG:*" > screen_off_log.txt || true
 echo "::group::Log captured while the screen was off"
@@ -41,21 +78,16 @@ echo "::endgroup::"
 adb shell input keyevent 26
 sleep 1
 
-if grep -q "LOAD_OK http://$FIXTURE_HOST/chapter2.html" screen_off_log.txt; then
+if [ "$SCREEN_OFF_RESULT" -eq 0 ]; then
   echo "PASS: chapter2 was fetched and extracted while the screen was off."
   exit 0
 fi
 
-echo "chapter2 was NOT fetched while the screen was off. Checking whether it loads now that the screen is back on, to tell a screen-off-specific failure apart from TTS/auto-advance not working on this emulator at all..."
-sleep 15
-adb logcat -d -s "$TAG:*" > screen_on_log.txt || true
-echo "::group::Log captured after turning the screen back on"
-cat screen_on_log.txt
-echo "::endgroup::"
-
-if grep -q "LOAD_OK http://$FIXTURE_HOST/chapter2.html" screen_on_log.txt; then
+echo "chapter2 was NOT fetched while the screen was off. Checking whether it loads now that the screen is back on, to tell a screen-off-specific failure apart from auto-advance simply needing more time than this test gave it..."
+if wait_for_log 45 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
   echo "FAIL: chapter2 only loaded after the screen came back on -- the screen-off case specifically is still broken."
 else
-  echo "FAIL (inconclusive): chapter2 never loaded even with the screen on -- check whether this emulator image's TTS engine is the issue rather than the screen-off fix itself."
+  echo "FAIL (inconclusive): chapter2 never loaded even with the screen on. Either TTS never completed on this emulator (check the diagnostics below for whether it's even running), or it just needs more time than this test allows for."
+  dump_diagnostics
 fi
 exit 1
