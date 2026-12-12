@@ -1,5 +1,13 @@
+import { useEffect, useState } from "react";
 import type { PlaybackState } from "../lib/tts";
 import type { TtsSettings } from "../lib/storage";
+
+const SLEEP_TIMER_OPTIONS = [
+  { label: "Off", minutes: null },
+  { label: "15 min", minutes: 15 },
+  { label: "30 min", minutes: 30 },
+  { label: "4 hours", minutes: 240 },
+] as const;
 
 interface Props {
   state: PlaybackState;
@@ -16,6 +24,16 @@ interface Props {
   onPitchChange: (pitch: number) => void;
   onVoiceChange: (voiceURI: string) => void;
   onWordsPerChunkChange: (wordsPerChunk: number) => void;
+  sleepTimerEndsAt: number | null;
+  onSleepTimerChange: (minutes: number | null) => void;
+}
+
+function formatRemaining(ms: number): string {
+  const totalMinutes = Math.max(1, Math.round(ms / 60000));
+  if (totalMinutes < 60) return `${totalMinutes}m left`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes === 0 ? `${hours}h left` : `${hours}h ${minutes}m left`;
 }
 
 export function PlayerBar({
@@ -33,7 +51,19 @@ export function PlayerBar({
   onPitchChange,
   onVoiceChange,
   onWordsPerChunkChange,
+  sleepTimerEndsAt,
+  onSleepTimerChange,
 }: Props) {
+  // Re-renders periodically just so the "Xm left" label stays roughly
+  // accurate -- the actual stop is driven by Reader's own setTimeout,
+  // this is display-only.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!sleepTimerEndsAt) return;
+    const id = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, [sleepTimerEndsAt]);
+
   return (
     <div className="player-bar">
       <div className="player-transport">
@@ -123,6 +153,26 @@ export function PlayerBar({
             value={settings.wordsPerChunk}
             onChange={(e) => onWordsPerChunkChange(Number(e.target.value))}
           />
+        </label>
+        <label>
+          Sleep timer{" "}
+          <span>{sleepTimerEndsAt ? formatRemaining(sleepTimerEndsAt - now) : "Off"}</span>
+          <select
+            value=""
+            onChange={(e) => {
+              if (!e.target.value) return;
+              onSleepTimerChange(e.target.value === "off" ? null : Number(e.target.value));
+            }}
+          >
+            <option value="" disabled>
+              Set…
+            </option>
+            {SLEEP_TIMER_OPTIONS.map((opt) => (
+              <option key={opt.label} value={opt.minutes === null ? "off" : opt.minutes}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </label>
       </div>
     </div>

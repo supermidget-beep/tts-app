@@ -27,8 +27,8 @@ site specifically doesn't work there.
 - `src/` — the same React reader UI/pattern as `web/`: a Library
   (IndexedDB-backed, same schema), a Reader with the play/pause/speed/
   pitch/voice player bar, and Settings.
-- `android/` — the native shell. Two custom Kotlin pieces beyond
-  Capacitor's defaults:
+- `android/` — the native shell. Custom Kotlin pieces beyond Capacitor's
+  defaults:
   - `ChapterExtractorPlugin.kt` — creates a hidden `WebView`, loads a URL,
     waits for it to go quiet (a Cloudflare interstitial redirects to the
     real page after solving its own challenge, so a page can finish
@@ -54,6 +54,17 @@ site specifically doesn't work there.
     `speak()` call also carries a shared `KEY_PARAM_SESSION_ID` to keep
     consecutive words on the same underlying audio session, smoothing the
     gap between them.
+  - `PlaybackService.kt` / `PlaybackServicePlugin.kt` — a foreground
+    service + partial wake lock, started while TTS is playing and stopped
+    otherwise (`src/lib/playbackService.ts`, wired up in `Reader.tsx`).
+    Without this, Android suspends/throttles the app once the screen
+    turns off and the device goes idle (Doze), which would stall chapter
+    fetches and TTS between chunks; this is the same mechanism every
+    music/podcast app uses to keep playing with the screen off. It does
+    **not** survive the app being swiped away from recents — that
+    destroys the Activity, and with it the WebView all of this app's
+    extraction/TTS-driving logic runs in, which no foreground service can
+    keep alive on its own.
 
 ## Getting the app onto your phone
 
@@ -104,11 +115,6 @@ edit/run/debug loop on an emulator or physical device.
 
 ## Known limitations
 
-- Untested on a real device as of this writing — this was written and
-  wired up without access to Android build tooling in the environment
-  that built it, so the *first* real test of the native plugin, share
-  handling, and TTS behavior is whatever you run into on your phone.
-  Report back anything that doesn't work as expected.
 - No custom app icon yet (Capacitor's default placeholder icon/splash
   screen).
 - A hidden `WebView` still has to fully load each page (including
@@ -116,5 +122,11 @@ edit/run/debug loop on an emulator or physical device.
   opening a chapter is slower than the backend-fetch approach when a site
   *isn't* protected.
 - Pausing playback can't resume mid-sentence — it resumes from the start
-  of the current chunk (a sentence or so), the same granularity as the
-  web app.
+  of the current chunk (a word or small group of words, configurable from
+  the player bar), the same granularity as the web app.
+- Background playback (screen off) only lasts as long as the app itself
+  is still open (not swiped away from recents) — see `PlaybackService.kt`
+  above.
+- The sleep timer (player bar) counts down in real wall-clock time once
+  set, independent of pausing/resuming in between, and stops TTS
+  (`TtsController.stop()`) when it fires.

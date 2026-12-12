@@ -1,7 +1,12 @@
 package com.supermidget.wuxiareader
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.getcapacitor.BridgeActivity
 
 // Handles Android's native "Share" sheet (registered via the ACTION_SEND
@@ -22,8 +27,10 @@ class MainActivity : BridgeActivity() {
         registerPlugin(ChapterExtractorPlugin::class.java)
         registerPlugin(ShareReceiverPlugin::class.java)
         registerPlugin(NativeTtsPlugin::class.java)
+        registerPlugin(PlaybackServicePlugin::class.java)
         super.onCreate(savedInstanceState)
         handleIntent(intent, live = false)
+        requestNotificationPermissionIfNeeded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -41,5 +48,21 @@ class MainActivity : BridgeActivity() {
         } else {
             pendingSharedText = text
         }
+    }
+
+    // Android 13+ requires this permission at runtime for the "Reading…"
+    // notification PlaybackService posts to actually be visible.
+    // PlaybackService still runs as a foreground service (and keeps its
+    // wake lock) even if this is denied -- only the notification itself
+    // would be invisible -- so this is a nice-to-have prompt, not a gate
+    // on anything working.
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
     }
 }

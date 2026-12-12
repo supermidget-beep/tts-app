@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { fetchChapter, fetchToc, type ChapterData, type TocChapter } from "../lib/api";
 import { TtsController, getVoices, type PlaybackState, type SpeechSynthesisVoice } from "../lib/tts";
 import { saveBookChapters, updateBookPosition, upsertBookFromChapter } from "../lib/storage";
+import { startPlaybackService, stopPlaybackService } from "../lib/playbackService";
 import { useTtsSettings } from "../lib/useTtsSettings";
 import { PlayerBar } from "../components/PlayerBar";
 
@@ -20,6 +21,13 @@ export function Reader() {
   const [playbackState, setPlaybackState] = useState<PlaybackState>("idle");
   const [currentParagraph, setCurrentParagraph] = useState(0);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  // The wall-clock time the sleep timer should fire at, or null when
+  // none is set. Kept as an absolute timestamp (not a remaining
+  // duration) so it counts down in real time regardless of pausing and
+  // resuming in between -- matching how "sleep timer" works in most
+  // audio apps.
+  const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
+  const sleepTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const { settings, update: updateSettings, loaded: settingsLoaded } = useTtsSettings();
   const controllerRef = useRef<TtsController | null>(null);
@@ -39,7 +47,22 @@ export function Reader() {
   useEffect(() => {
     if (!settingsLoaded || controllerRef.current) return;
     controllerRef.current = new TtsController(settings.rate, settings.pitch, settings.wordsPerChunk, {
-      onStateChange: setPlaybackState,
+      onStateChange: (state) => {
+        setPlaybackState(state);
+        // Keeps the app alive and un-throttled with the screen off (see
+        // playbackService.ts/PlaybackService.kt) for as long as TTS is
+        // actually going, and nothing in particular when it isn't --
+        // "ended" briefly passes through here on the way to the next
+        // chapter's "playing" during auto-advance, so this flickers the
+        // notification off and immediately back on rather than leaving
+        // it running across that gap, but the service/wake lock restart
+        // is cheap and the gap itself is milliseconds.
+        if (state === "playing") {
+          void startPlaybackService(chapterRef.current?.title ?? "Wuxia Reader", "Reading aloud");
+        } else {
+          void stopPlaybackService();
+        }
+      },
       onParagraphChange: setCurrentParagraph,
       onChapterEnd: () => {
         const nextUrl = chapterRef.current?.nextUrl;
@@ -59,6 +82,34 @@ export function Reader() {
     const idx = settings.voiceURI ? voices.findIndex((v) => v.voiceURI === settings.voiceURI) : -1;
     controllerRef.current.setVoice(idx >= 0 ? idx : null);
   }, [settings.voiceURI, voices, settingsLoaded]);
+
+  // Starting a new timer always clears any previous one first, so
+  // picking a different duration just replaces it rather than stacking.
+  // Picking "Off" (minutes === null) cancels without scheduling a new
+  // one.
+  const setSleepTimer = useCallback((minutes: number | null) => {
+    if (sleepTimeoutRef.current) {
+      clearTimeout(sleepTimeoutRef.current);
+      sleepTimeoutRef.current = null;
+    }
+    if (minutes === null) {
+      setSleepTimerEndsAt(null);
+      return;
+    }
+    const ms = minutes * 60 * 1000;
+    setSleepTimerEndsAt(Date.now() + ms);
+    sleepTimeoutRef.current = setTimeout(() => {
+      sleepTimeoutRef.current = null;
+      setSleepTimerEndsAt(null);
+      controllerRef.current?.stop();
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (sleepTimeoutRef.current) clearTimeout(sleepTimeoutRef.current);
+    };
+  }, []);
 
   const loadChapter = useCallback(async (url: string, opts: { autoplay: boolean; isBack?: boolean }) => {
     setLoading(true);
@@ -227,6 +278,8 @@ export function Reader() {
             updateSettings({ wordsPerChunk });
             controllerRef.current?.setWordsPerChunk(wordsPerChunk);
           }}
+          sleepTimerEndsAt={sleepTimerEndsAt}
+          onSleepTimerChange={setSleepTimer}
         />
       )}
     </div>

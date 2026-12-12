@@ -41,6 +41,16 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+
+        <!-- Foreground service that keeps this app's process (and the
+             WebView JS driving chapter fetches + TTS inside it) alive and
+             un-throttled while the screen is off during active reading.
+             See PlaybackService.kt for why this is needed and what it
+             doesn't cover. -->
+        <service
+            android:name=".PlaybackService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="false" />
     </application>
 
     <!-- Package-visibility (Android 11+/API 30+) declarations needed for
@@ -60,4 +70,16 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Lets PlaybackService run as a foreground service (exempt from most
+         Doze/background-execution limits) and hold a wake lock so the
+         CPU stays on, screen off, while fetching the next chapter and
+         driving TTS between chunks. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Runtime-requested on Android 13+ (see MainActivity.onCreate) so the
+         "Reading…" notification is actually visible; the foreground
+         service and wake lock above still work even if this is denied,
+         just without a visible notification. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 </manifest>
