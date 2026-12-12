@@ -81,10 +81,13 @@ site specifically doesn't work there.
     second line of defense (and because that CI check only covers one
     emulator/Android version), `PlaybackServicePlugin.kt` also has
     `setKeepScreenOn()`, which sets/clears
-    `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` in lockstep with the
-    same playing/not-playing state, so on a device where the above still
-    isn't enough, the screen stays on (and thus unthrottled) for as long
-    as TTS is actually playing, turning off once it stops (paused,
+    `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` in lockstep with
+    `TtsSettings.keepScreenOn` (default **on**) AND the playing/not-
+    playing state together, driven from `Reader.tsx`. It's a "Keep
+    screen on while playing" checkbox in the player bar, not an automatic
+    fallback — on a device where the above still isn't enough, leaving it
+    on keeps the screen awake (and thus unthrottled) for as long as TTS
+    is actually playing, turning off once it stops (paused,
     manually stopped, or the sleep timer firing).
 
 ## Getting the app onto your phone
@@ -157,15 +160,17 @@ edit/run/debug loop on an emulator or physical device.
 - Auto-advance with the screen genuinely off/locked is covered by the
   `screen-off-emulator-test` CI job (see above) and passes there, but
   that's one emulator/Android version, not every real device out in the
-  wild. As a fallback in case a given device still struggles with it,
-  the app itself also suppresses the screen's own auto-timeout for as
-  long as TTS is actively playing — see the `setKeepScreenOn()` note on
-  `PlaybackService.kt`/`PlaybackServicePlugin.kt` above — so the screen
-  stays on (not truly off) rather than risk stalling. Manually pressing
-  the phone's power button to lock it still turns the screen off
-  regardless, and auto-advance may not survive that. Either way, this
-  only lasts as long as the app itself is open (not swiped away from
-  recents).
+  wild. "Keep screen on while playing" in the player bar (on by default)
+  is there in case a given device still struggles with it — turning it
+  on suppresses the screen's own auto-timeout for as long as TTS is
+  actually playing (see the `setKeepScreenOn()` note on
+  `PlaybackService.kt`/`PlaybackServicePlugin.kt` above), so the screen
+  stays on (not truly off) rather than risk stalling; turning it off
+  lets the screen sleep normally and relies entirely on the CI-verified
+  path above. Manually pressing the phone's power button to lock it
+  still turns the screen off regardless of this setting, and auto-advance
+  may not survive that. Either way, this only lasts as long as the app
+  itself is open (not swiped away from recents).
 - The sleep timer (player bar) counts down in real wall-clock time once
   set, independent of pausing/resuming in between, and stops TTS
   (`TtsController.stop()`) when it fires — the screen is then free to

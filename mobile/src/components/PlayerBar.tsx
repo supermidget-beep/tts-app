@@ -26,6 +26,7 @@ interface Props {
   onWordsPerChunkChange: (wordsPerChunk: number) => void;
   sleepTimerEndsAt: number | null;
   onSleepTimerChange: (minutes: number | null) => void;
+  onKeepScreenOnChange: (keepScreenOn: boolean) => void;
 }
 
 function formatRemaining(ms: number): string {
@@ -53,6 +54,7 @@ export function PlayerBar({
   onWordsPerChunkChange,
   sleepTimerEndsAt,
   onSleepTimerChange,
+  onKeepScreenOnChange,
 }: Props) {
   // Re-renders periodically just so the "Xm left" label stays roughly
   // accurate -- the actual stop is driven by Reader's own setTimeout,
@@ -173,6 +175,14 @@ export function PlayerBar({
               </option>
             ))}
           </select>
+        </label>
+        <label className="keep-screen-on">
+          <input
+            type="checkbox"
+            checked={settings.keepScreenOn}
+            onChange={(e) => onKeepScreenOnChange(e.target.checked)}
+          />
+          Keep screen on while playing
         </label>
       </div>
     </div>

@@ -27,6 +27,11 @@ export interface TtsSettings {
   pitch: number;
   voiceURI: string | null;
   wordsPerChunk: number;
+  // Whether to suppress the screen's auto-timeout while TTS is actively
+  // playing (see setKeepScreenOn() in playbackService.ts). Defaults to on
+  // since that's the behavior this app shipped with before it became a
+  // user-facing toggle.
+  keepScreenOn: boolean;
 }
 
 interface ReaderDB extends DBSchema {
@@ -185,7 +190,13 @@ export async function deleteBook(id: string): Promise<void> {
   await db.delete("books", id);
 }
 
-const DEFAULT_TTS_SETTINGS: TtsSettings = { rate: 1, pitch: 1, voiceURI: null, wordsPerChunk: 5 };
+const DEFAULT_TTS_SETTINGS: TtsSettings = {
+  rate: 1,
+  pitch: 1,
+  voiceURI: null,
+  wordsPerChunk: 5,
+  keepScreenOn: true,
+};
 
 export async function loadTtsSettings(): Promise<TtsSettings> {
   const db = await getDb();

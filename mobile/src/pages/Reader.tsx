@@ -62,13 +62,9 @@ export function Reader() {
         } else {
           void stopPlaybackService();
         }
-        // The foreground service + wake lock above weren't enough on
-        // their own to keep fetching the next chapter reliable with the
-        // screen truly off. Keeping the screen on sidesteps that
-        // entirely -- it's only on while this is actually "playing", off
-        // the instant playback stops for any reason (pause, manual stop,
-        // or the sleep timer firing).
-        void setKeepScreenOn(state === "playing");
+        // Keeping the screen on while playing (if the user has that
+        // setting on) is handled by the effect below, which reacts to
+        // playbackState directly -- it doesn't need to be set here too.
       },
       onParagraphChange: setCurrentParagraph,
       onChapterEnd: () => {
@@ -89,6 +85,16 @@ export function Reader() {
     const idx = settings.voiceURI ? voices.findIndex((v) => v.voiceURI === settings.voiceURI) : -1;
     controllerRef.current.setVoice(idx >= 0 ? idx : null);
   }, [settings.voiceURI, voices, settingsLoaded]);
+
+  // Suppresses the screen's auto-timeout while TTS is actually playing,
+  // if the user has that setting on (player bar) -- see the
+  // setKeepScreenOn() note in playbackService.ts for why. Keyed on both
+  // so toggling the setting mid-playback applies immediately rather than
+  // waiting for the next play/pause.
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    void setKeepScreenOn(settings.keepScreenOn && playbackState === "playing");
+  }, [settings.keepScreenOn, playbackState, settingsLoaded]);
 
   // Starting a new timer always clears any previous one first, so
   // picking a different duration just replaces it rather than stacking.
@@ -287,6 +293,7 @@ export function Reader() {
           }}
           sleepTimerEndsAt={sleepTimerEndsAt}
           onSleepTimerChange={setSleepTimer}
+          onKeepScreenOnChange={(keepScreenOn) => updateSettings({ keepScreenOn })}
         />
       )}
     </div>
