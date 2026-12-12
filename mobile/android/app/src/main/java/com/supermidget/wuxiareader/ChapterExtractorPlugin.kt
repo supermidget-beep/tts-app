@@ -3,8 +3,6 @@ package com.supermidget.wuxiareader
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
-import android.view.View
-import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -77,22 +75,29 @@ class ChapterExtractorPlugin : Plugin() {
 
         val mainHandler = Handler(Looper.getMainLooper())
         mainHandler.post {
-            val hostActivity = activity
-            if (hostActivity == null) {
-                call.reject("No activity available")
-                return@post
-            }
-
-            val webView = WebView(hostActivity)
-            val rootView = hostActivity.findViewById<ViewGroup>(android.R.id.content)
-            webView.layoutParams = ViewGroup.LayoutParams(1, 1)
-            webView.visibility = View.GONE
-            rootView?.addView(webView)
+            // Built with the application context and never attached to any
+            // View hierarchy -- previously this attached a 1x1/GONE WebView
+            // to the Activity's own content view, which worked fine on
+            // screen but broke auto-advance (fetching the next chapter)
+            // with the screen off: Chromium treats every WebView hosted in
+            // a window as "hidden"/backgrounded the moment that window
+            // itself stops being visible (screen off), independent of any
+            // app-level wake lock or foreground service, and throttles or
+            // stalls its JS/navigation accordingly. A WebView that was
+            // never tied to the Activity's window in the first place isn't
+            // subject to that: there's no window-visibility change for
+            // Chromium to react to.
+            val webView = WebView(context.applicationContext)
+            // Never added to a parent, so nothing ever triggers a
+            // measure/layout pass on it; lay it out manually so it has a
+            // valid (if tiny) size rather than 0x0, matching the harmless
+            // 1x1 size the previous attached version had.
+            webView.measure(1, 1)
+            webView.layout(0, 0, 1, 1)
 
             var finished = false
             fun cleanup() {
                 mainHandler.post {
-                    rootView?.removeView(webView)
                     webView.destroy()
                 }
             }

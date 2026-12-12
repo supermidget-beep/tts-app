@@ -34,6 +34,15 @@ site specifically doesn't work there.
     real page after solving its own challenge, so a page can finish
     loading more than once), then injects `readability.js` +
     `extract.js` (both bundled as Android assets) and returns the result.
+    The `WebView` is constructed with the application context and never
+    attached to any `View` hierarchy -- it used to be attached (1x1,
+    `GONE`) to the Activity's own content view, which worked fine with the
+    screen on but broke auto-advance with the screen off: Chromium
+    backgrounds/throttles every `WebView` hosted in a window the moment
+    that window stops being visible, independent of any wake lock or
+    foreground service, since there's otherwise no reason for a hidden
+    page to keep doing work. A `WebView` never tied to the Activity's
+    window has no window-visibility change for Chromium to react to.
   - `MainActivity.kt` / `ShareReceiverPlugin.kt` — Android's native
     "Share" sheet (`ACTION_SEND` intent-filter) instead of the Web Share
     Target API the PWA uses.

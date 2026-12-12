@@ -24,6 +24,13 @@ class PlaybackServicePlugin : Plugin() {
             putExtra("subtitle", subtitle)
         }
         ContextCompat.startForegroundService(context, intent)
+        // Belt-and-suspenders alongside ChapterExtractorPlugin's own
+        // window-detached WebView: WebView.resumeTimers() is a global,
+        // process-wide call (it affects every WebView, not just the one
+        // it's invoked on), so this reasserts "don't pause JS timers" on
+        // the main app WebView too, every time playback (re)starts, in
+        // case anything else in the chain ever pauses them.
+        bridge?.webView?.resumeTimers()
         call.resolve()
     }
 
