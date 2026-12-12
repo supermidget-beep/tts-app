@@ -69,14 +69,10 @@ jobs:
   # window-detached WebView, PlaybackService's wake lock + foreground
   # service, and the FLAG_KEEP_SCREEN_ON fallback) actually works, instead
   # of relying entirely on manual device testing for a bug this hard to
-  # reproduce reliably by hand. macOS runners are used specifically
-  # because GitHub's standard Linux runners have no hardware-accelerated
-  # virtualization (no /dev/kvm), which makes the Android emulator
-  # impractically slow there; macOS runners support HVF-backed
-  # acceleration out of the box.
+  # reproduce reliably by hand.
   screen-off-emulator-test:
     needs: build
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +80,20 @@ jobs:
         with:
           name: wuxia-reader-debug-apk
           path: apk
+
+      # GitHub's hosted macOS runners were tried first and don't work for
+      # this at all: they're themselves VMs, and Apple's Hypervisor
+      # framework can't do nested virtualization inside one -- emulator
+      # boot fails immediately with "HVF error: HV_UNSUPPORTED" every
+      # time, regardless of any emulator option. Linux runners DO expose
+      # /dev/kvm, just with permissions too restrictive for the actions
+      # runner user by default; this is the standard fix documented by
+      # reactivecircus/android-emulator-runner itself.
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
 
       # Serves the two fixture chapter pages (mobile/android/ci-fixtures/)
       # over plain HTTP, reachable from inside the emulator at
@@ -102,17 +112,9 @@ jobs:
         with:
           api-level: 30
           target: google_apis
-          # GitHub's macos-latest runners are Apple Silicon (aarch64) now,
-          # and QEMU2 refuses to run a system image whose arch doesn't
-          # match the host's -- arm64-v8a, not x86_64.
-          arch: arm64-v8a
+          arch: x86_64
           disable-animations: true
-          # swiftshader_indirect (a software renderer, the right choice on
-          # GPU-less Linux CI hosts) made the emulator fail to come up at
-          # all on this macOS/Apple-Silicon runner, which has working
-          # hardware-accelerated graphics natively -- leave -gpu unset so
-          # the emulator picks an appropriate backend itself.
-          emulator-options: -no-snapshot-save -no-window -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             set -e
             adb wait-for-device
