@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { fetchChapter, fetchToc, type ChapterData, type TocChapter } from "../lib/api";
 import { TtsController, getVoices, type PlaybackState, type SpeechSynthesisVoice } from "../lib/tts";
 import { saveBookChapters, updateBookPosition, upsertBookFromChapter } from "../lib/storage";
-import { startPlaybackService, stopPlaybackService } from "../lib/playbackService";
+import { startPlaybackService, stopPlaybackService, setKeepScreenOn } from "../lib/playbackService";
 import { useTtsSettings } from "../lib/useTtsSettings";
 import { PlayerBar } from "../components/PlayerBar";
 
@@ -62,6 +62,13 @@ export function Reader() {
         } else {
           void stopPlaybackService();
         }
+        // The foreground service + wake lock above weren't enough on
+        // their own to keep fetching the next chapter reliable with the
+        // screen truly off. Keeping the screen on sidesteps that
+        // entirely -- it's only on while this is actually "playing", off
+        // the instant playback stops for any reason (pause, manual stop,
+        // or the sleep timer firing).
+        void setKeepScreenOn(state === "playing");
       },
       onParagraphChange: setCurrentParagraph,
       onChapterEnd: () => {

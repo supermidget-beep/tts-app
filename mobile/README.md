@@ -73,7 +73,16 @@ site specifically doesn't work there.
     **not** survive the app being swiped away from recents — that
     destroys the Activity, and with it the WebView all of this app's
     extraction/TTS-driving logic runs in, which no foreground service can
-    keep alive on its own.
+    keep alive on its own. In practice, even with this plus a window-
+    detached extractor `WebView` (see `ChapterExtractorPlugin.kt` above),
+    fetching the next chapter with the screen genuinely off still wasn't
+    reliable, for reasons that weren't fully pinned down. The fallback,
+    also in `PlaybackServicePlugin.kt`: `setKeepScreenOn()` sets/clears
+    `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` in lockstep with the
+    same playing/not-playing state, so the screen only turns off once TTS
+    actually stops (paused, manually stopped, or the sleep timer firing)
+    — sidestepping the whole question, since none of Android's screen-off
+    throttling applies while the screen is genuinely on.
 
 ## Getting the app onto your phone
 
@@ -133,9 +142,15 @@ edit/run/debug loop on an emulator or physical device.
 - Pausing playback can't resume mid-sentence — it resumes from the start
   of the current chunk (a word or small group of words, configurable from
   the player bar), the same granularity as the web app.
-- Background playback (screen off) only lasts as long as the app itself
-  is still open (not swiped away from recents) — see `PlaybackService.kt`
-  above.
+- Reading continues while the screen's auto-timeout is suppressed for as
+  long as TTS is actively playing — see the `setKeepScreenOn()` note on
+  `PlaybackService.kt`/`PlaybackServicePlugin.kt` above for why. The
+  screen itself stays **on** while reading (this is a trade-off for
+  reliability, not a true screen-off mode); pressing the phone's power
+  button to manually lock it still turns the screen off regardless, and
+  chapter auto-advance may not survive that. Only lasts as long as the
+  app itself is open (not swiped away from recents).
 - The sleep timer (player bar) counts down in real wall-clock time once
   set, independent of pausing/resuming in between, and stops TTS
-  (`TtsController.stop()`) when it fires.
+  (`TtsController.stop()`) when it fires — the screen is then free to
+  turn off normally.

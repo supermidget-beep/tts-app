@@ -55,4 +55,36 @@ class PlaybackServicePlugin : Plugin() {
         }
         call.resolve()
     }
+
+    // Keeping the screen off while reading continues turned out not to be
+    // reliable even with the foreground service + wake lock above and a
+    // window-detached extractor WebView (see ChapterExtractorPlugin.kt):
+    // fetching the next chapter with the screen off still didn't
+    // consistently work, for reasons that weren't fully pinned down.
+    // FLAG_KEEP_SCREEN_ON sidesteps the question entirely -- with the
+    // screen actually on, none of Android's screen-off throttling
+    // (Doze, Chromium's window-visibility backgrounding, or anything
+    // else) ever applies in the first place. Reader.tsx calls this with
+    // true exactly when TTS is playing and false otherwise (paused,
+    // stopped, or the sleep timer firing), so the screen only stays on
+    // while actively reading.
+    @PluginMethod
+    fun setKeepScreenOn(call: PluginCall) {
+        try {
+            val enabled = call.getBoolean("enabled") ?: false
+            val hostActivity = activity
+            if (hostActivity != null) {
+                hostActivity.runOnUiThread {
+                    if (enabled) {
+                        hostActivity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        hostActivity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w("PlaybackServicePlugin", "Failed to toggle keep-screen-on", e)
+        }
+        call.resolve()
+    }
 }
