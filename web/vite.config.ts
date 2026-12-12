@@ -12,6 +12,13 @@ const basePath = process.env.VITE_BASE_PATH ?? "/";
 // https://vite.dev/config/
 export default defineConfig({
   base: basePath,
+  // See mobile/vite.config.ts for why: the default esbuild target leaves
+  // ES2021 syntax like `||=`/`??=` untranspiled, assuming a modern-enough
+  // browser. Less of a risk here than for Android's bundled WebView, but
+  // a free, no-downside hardening against any visitor on an older engine.
+  build: {
+    target: "es2017",
+  },
   plugins: [
     react(),
     VitePWA({
