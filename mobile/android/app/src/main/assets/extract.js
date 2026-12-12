@@ -41,7 +41,7 @@
     }
   }
 
-  function findNavLink(root, baseUrl, textRe, attrRe) {
+  function findNavLink(root, baseUrl, textRe, attrRe, relValue) {
     const anchors = root.querySelectorAll("a[href]");
     const candidates = new Map();
     anchors.forEach((el) => {
@@ -53,7 +53,16 @@
       const id = (el.getAttribute("id") || "").toLowerCase();
       const aria = (el.getAttribute("aria-label") || "").toLowerCase();
       let score = 0;
-      if (rel === "next" || rel === "prev") score += 5;
+      // Only scores rel="next"/"prev" when actually looking for that
+      // relation -- this used to score it unconditionally, so a page's
+      // rel="next" link (chapter1's own "Next Chapter" anchor, say) was
+      // also miscounted as a *table of contents* candidate (the only
+      // other call this feeds, findNavLink(..., TOC_TEXT_RE, TOC_ATTR_RE)
+      // with no relValue): any page with nothing but a next/prev link
+      // got that same link returned as tocUrl too, triggering a pointless
+      // extra extractToc() fetch of the next chapter's own URL right
+      // after every chapter load.
+      if (relValue && rel === relValue) score += 5;
       if (textRe.test(text)) score += 4;
       if (attrRe.test(cls) || attrRe.test(id)) score += 3;
       if (attrRe.test(aria)) score += 2;
@@ -93,8 +102,8 @@
 
   global.__wuxiaExtractChapter = function () {
     const baseUrl = document.baseURI || location.href;
-    const nextUrl = findNavLink(document, baseUrl, NEXT_TEXT_RE, NEXT_ATTR_RE);
-    const prevUrl = findNavLink(document, baseUrl, PREV_TEXT_RE, PREV_ATTR_RE);
+    const nextUrl = findNavLink(document, baseUrl, NEXT_TEXT_RE, NEXT_ATTR_RE, "next");
+    const prevUrl = findNavLink(document, baseUrl, PREV_TEXT_RE, PREV_ATTR_RE, "prev");
     const tocUrl = findNavLink(document, baseUrl, TOC_TEXT_RE, TOC_ATTR_RE);
 
     document.querySelectorAll(JUNK_SELECTORS).forEach((el) => el.remove());
