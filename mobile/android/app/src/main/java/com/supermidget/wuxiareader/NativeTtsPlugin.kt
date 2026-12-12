@@ -152,6 +152,14 @@ class NativeTtsPlugin : Plugin() {
                                     emit("utteranceDone", utteranceId) { }
                                     if (utteranceId != null) {
                                         mainHandler.post {
+                                            // Logged unconditionally (not just on a
+                                            // match) so a duplicate/delayed onDone for
+                                            // an id that's since been superseded shows
+                                            // up in logcat as exactly that, instead of
+                                            // silently doing nothing -- see the
+                                            // mystery-second-extraction investigation
+                                            // this was added for.
+                                            Log.i(LOG_TAG, "ON_DONE $utteranceId (lastUtteranceId=$lastUtteranceId, pendingNextUrl=$pendingNextUrl, generation=$generation)")
                                             if (utteranceId == lastUtteranceId) maybeAutoAdvance()
                                         }
                                     }
@@ -242,6 +250,7 @@ class NativeTtsPlugin : Plugin() {
     // the chapter it's finishing already resolved.
     private fun maybeAutoAdvance() {
         val url = pendingNextUrl
+        Log.i(LOG_TAG, "MAYBE_AUTO_ADVANCE pendingNextUrl=$url generation=$generation")
         if (url == null) {
             notifyListeners("playbackEnded", JSObject())
             return
@@ -256,7 +265,10 @@ class NativeTtsPlugin : Plugin() {
                 // queueing speech or firing an event for a chapter the
                 // app has already moved on from, is exactly what
                 // `generation` exists for.
-                if (myGeneration != generation) return@post
+                if (myGeneration != generation) {
+                    Log.i(LOG_TAG, "AUTO_ADVANCE_STALE url=$url myGeneration=$myGeneration generation=$generation")
+                    return@post
+                }
                 // Captured into a local val so it smart-casts cleanly to
                 // non-null below -- `result` is itself already a val
                 // (a lambda parameter), but Kotlin won't always smart-
@@ -288,6 +300,7 @@ class NativeTtsPlugin : Plugin() {
                     }
                     pendingNextUrl = chapterResult.getString("nextUrl")
                     lastUtteranceId = chunks.last().first
+                    Log.i(LOG_TAG, "AUTO_ADVANCED url=$url newPendingNextUrl=$pendingNextUrl newLastUtteranceId=$lastUtteranceId")
                     notifyListeners("chapterAdvanced", chapterResult)
                 } catch (e: Throwable) {
                     Log.w(LOG_TAG, "Native auto-advance failed: ${e.message}")
@@ -333,6 +346,7 @@ class NativeTtsPlugin : Plugin() {
             lastWordsPerChunk = wordsPerChunk
             pendingNextUrl = nextUrl
             lastUtteranceId = parsed.lastOrNull()?.first
+            Log.i(LOG_TAG, "SPEAK_CHUNKS generation=$generation pendingNextUrl=$pendingNextUrl lastUtteranceId=$lastUtteranceId chunkCount=${parsed.size}")
             if (queueChunks(parsed, rate, pitch, voiceIndex)) call.resolve() else call.reject("Failed to queue speech")
         }
     }
@@ -342,6 +356,7 @@ class NativeTtsPlugin : Plugin() {
         mainHandler.post {
             generation += 1
             pendingNextUrl = null
+            Log.i(LOG_TAG, "STOP generation=$generation")
             tts?.stop()
             call.resolve()
         }

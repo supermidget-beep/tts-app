@@ -49,7 +49,12 @@ wait_for_log_after_marker() {
     local log marker_line match_line
     log=$(adb logcat -d -s "$TAG:*" 2>/dev/null)
     marker_line=$(grep -n "SCREEN_OFF_MARKER" <<<"$log" | head -1 | cut -d: -f1)
-    match_line=$(grep -n "$pattern" <<<"$log" | head -1 | cut -d: -f1)
+    # The *last* occurrence, not the first: an earlier, too-fast chapter
+    # could already match before the marker even exists, which would
+    # make a first-occurrence check never see a later, genuinely
+    # after-the-marker match at all (this bit the first version of this
+    # check -- see wait_for_log's own comment above).
+    match_line=$(grep -n "$pattern" <<<"$log" | tail -1 | cut -d: -f1)
     if [[ -n "$marker_line" && -n "$match_line" && "$match_line" -gt "$marker_line" ]]; then
       return 0
     fi
@@ -117,6 +122,7 @@ fi
 echo "chapter2 was NOT fetched while the screen was off. Checking whether it loads now that the screen is back on, to tell a screen-off-specific failure apart from auto-advance simply needing more time than this test gave it..."
 if wait_for_log 90 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
   echo "FAIL: chapter2 only loaded after the screen came back on -- the screen-off case specifically is still broken."
+  dump_diagnostics
 else
   echo "FAIL (inconclusive): chapter2 never loaded even with the screen on. Either TTS never completed on this emulator (check the diagnostics below for whether it's even running), or it just needs more time than this test allows for."
   dump_diagnostics
