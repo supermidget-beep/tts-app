@@ -1,4 +1,5 @@
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import type { ChapterData } from "./api";
 
 export interface SpeechSynthesisVoice {
   voiceURI: string;
@@ -21,11 +22,23 @@ interface ChunkPayload {
 }
 
 interface NativeTtsPlugin {
-  speakChunks(options: { chunks: ChunkPayload[]; rate: number; pitch: number; voice?: number }): Promise<void>;
+  speakChunks(options: {
+    chunks: ChunkPayload[];
+    rate: number;
+    pitch: number;
+    voice?: number;
+    // The chapter's own next-chapter URL and the current words-per-chunk
+    // setting, so native code can keep going on its own -- including
+    // fetching and speaking the *next* chapter -- without needing JS to
+    // still be running once this batch's last chunk finishes. See
+    // NativeTtsPlugin.kt's class comment for why that matters.
+    nextUrl?: string;
+    wordsPerChunk: number;
+  }): Promise<void>;
   stop(): Promise<void>;
   getVoices(): Promise<{ voices: SpeechSynthesisVoice[] }>;
   openInstall(): Promise<void>;
-  addListener(eventName: string, listenerFunc: (data: { id: string; message?: string }) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: string, listenerFunc: (data: any) => void): Promise<PluginListenerHandle>;
 }
 
 // Backed by android/.../NativeTtsPlugin.kt. Every remaining chunk of the
@@ -95,7 +108,19 @@ export function openVoiceInstall(): Promise<void> {
 export interface TtsCallbacks {
   onStateChange?: (state: PlaybackState) => void;
   onParagraphChange?: (paragraphIndex: number) => void;
+  // Fires once there's truly nothing left to play -- the last chapter in
+  // the book finished and there was no next-chapter URL to advance to.
+  // (Advancing to a next chapter that *does* exist is now handled
+  // natively; see NativeTtsPlugin.kt and onChapterAdvanced below.)
   onChapterEnd?: () => void;
+  // Fires when native code has already fetched and started speaking a
+  // new chapter on its own -- see NativeTtsPlugin.kt's class comment for
+  // why this happens natively instead of via a JS-driven fetch. By the
+  // time this arrives, audio for the new chapter may already be
+  // playing; this is purely for the caller to sync its own UI/history/
+  // storage state (Reader.tsx) to match. Can fire more than once in a
+  // row if the screen was off through several short chapters.
+  onChapterAdvanced?: (chapter: ChapterData) => void;
   onError?: (message: string) => void;
 }
 
@@ -104,6 +129,11 @@ export class TtsController {
   private wordsPerChunk: number;
   private chunks: Chunk[] = [];
   private chunkIndex = 0;
+  // The current chapter's own next-chapter URL, handed to native code
+  // on every speakChunks() call so it can auto-advance on its own --
+  // see NativeTtsPlugin.kt. Kept in sync with each chapterAdvanced event
+  // too, so the chain keeps working across any number of chapters.
+  private nextUrl: string | null = null;
   private rate: number;
   private pitch: number;
   private voiceIndex: number | null = null;
@@ -111,11 +141,16 @@ export class TtsController {
   private callbacks: TtsCallbacks;
   private lastReportedParagraph = -1;
   // Maps an utterance id from the currently-submitted batch back to its
-  // index into `chunks`. Replaced wholesale on every submitBatch() call,
-  // so an event from a batch that's since been superseded (pause/stop/
-  // skip/rate-pitch-voice/wordsPerChunk change) simply won't be found
-  // here and is ignored -- no separate generation counter needed for
-  // that.
+  // index into `chunks`, for live per-word highlighting. Only ever has
+  // entries for a batch *this controller* submitted (submitBatch()
+  // below) -- a batch a native auto-advance queued on its own uses ids
+  // this map never saw, so highlighting simply resets to the chapter's
+  // start when that happens (see handleChapterAdvanced) rather than
+  // tracking it word-by-word; the chapter itself is still always right.
+  // Replaced wholesale on every submitBatch() call, so an event from a
+  // batch that's since been superseded (pause/stop/skip/rate-pitch-
+  // voice/wordsPerChunk change) simply won't be found here and is
+  // ignored -- no separate generation counter needed for that.
   private idToChunkIndex = new Map<string, number>();
 
   constructor(rate: number, pitch: number, wordsPerChunk: number, callbacks: TtsCallbacks = {}) {
@@ -124,13 +159,18 @@ export class TtsController {
     this.wordsPerChunk = wordsPerChunk;
     this.callbacks = callbacks;
     void NativeTts.addListener("utteranceStart", ({ id }) => this.handleUtteranceStart(id));
-    void NativeTts.addListener("utteranceDone", ({ id }) => this.handleUtteranceDone(id));
     void NativeTts.addListener("utteranceError", ({ id, message }) => this.handleUtteranceError(id, message));
+    void NativeTts.addListener("chapterAdvanced", (data: ChapterData) => this.handleChapterAdvanced(data));
+    void NativeTts.addListener("autoAdvanceError", ({ message }: { message?: string }) =>
+      this.callbacks.onError?.(message ?? "Failed to load the next chapter"),
+    );
+    void NativeTts.addListener("playbackEnded", () => this.handlePlaybackEnded());
   }
 
-  loadParagraphs(paragraphs: string[], startParagraphIndex = 0) {
+  loadParagraphs(paragraphs: string[], nextUrl: string | null, startParagraphIndex = 0) {
     this.interrupt();
     this.paragraphs = paragraphs;
+    this.nextUrl = nextUrl;
     this.chunks = splitIntoChunks(paragraphs, this.wordsPerChunk);
     this.chunkIndex = this.chunks.findIndex((c) => c.paragraphIndex >= startParagraphIndex);
     if (this.chunkIndex < 0) this.chunkIndex = 0;
@@ -256,7 +296,13 @@ export class TtsController {
   }
 
   // Submits every remaining chunk (from chunkIndex onward) to the engine
-  // in one batch and lets it own the pacing between them entirely.
+  // in one batch and lets it own the pacing between them entirely, along
+  // with nextUrl so it can auto-advance past this batch's end on its
+  // own -- see NativeTtsPlugin.kt. This is a defensive guard against
+  // being called with nothing left to submit at all (e.g. jumping past
+  // the last chunk); it's not the normal "chapter ended" path -- that's
+  // playbackEnded, fired natively once an actual queued batch's last
+  // utterance finishes with no next chapter to go to.
   private submitBatch() {
     const remaining = this.chunks.slice(this.chunkIndex);
     if (remaining.length === 0) {
@@ -277,6 +323,8 @@ export class TtsController {
       rate: this.rate,
       pitch: this.pitch,
       voice: this.voiceIndex ?? undefined,
+      nextUrl: this.nextUrl ?? undefined,
+      wordsPerChunk: this.wordsPerChunk,
     }).catch(() => {
       this.callbacks.onError?.("Speech error while reading this chapter.");
     });
@@ -284,23 +332,45 @@ export class TtsController {
 
   private handleUtteranceStart(id: string) {
     const idx = this.idToChunkIndex.get(id);
-    if (idx === undefined) return; // from a batch that's since been superseded
+    // Not found either because it's from a batch this controller has
+    // since moved on from, or because it's a chunk a native auto-
+    // advance queued on its own (see the class comment on
+    // idToChunkIndex) -- either way, nothing to highlight.
+    if (idx === undefined) return;
     this.chunkIndex = idx;
     this.reportParagraph();
-  }
-
-  private handleUtteranceDone(id: string) {
-    const idx = this.idToChunkIndex.get(id);
-    if (idx === undefined) return;
-    if (idx === this.chunks.length - 1) {
-      this.chunkIndex = this.chunks.length;
-      this.setState("ended");
-      this.callbacks.onChapterEnd?.();
-    }
   }
 
   private handleUtteranceError(id: string, message: string | undefined) {
     if (this.idToChunkIndex.get(id) === undefined) return;
     this.callbacks.onError?.(`Speech error: ${message ?? "unknown"}`);
+  }
+
+  // Native has already fetched this chapter and started speaking it
+  // (queued right behind whatever was playing before, no gap) by the
+  // time this fires -- this just syncs this controller's own
+  // bookkeeping to match, plus notifies the caller (Reader.tsx) so it
+  // can update UI/history/storage. Resets per-word highlighting to this
+  // chapter's start rather than trying to track it live -- see the class
+  // comment on idToChunkIndex.
+  private handleChapterAdvanced(data: ChapterData) {
+    this.paragraphs = data.paragraphs;
+    this.nextUrl = data.nextUrl;
+    this.chunks = splitIntoChunks(data.paragraphs, this.wordsPerChunk);
+    this.chunkIndex = 0;
+    this.idToChunkIndex = new Map();
+    this.lastReportedParagraph = -1;
+    if (this.state !== "playing") this.setState("playing");
+    this.reportParagraph();
+    this.callbacks.onChapterAdvanced?.(data);
+  }
+
+  // There's truly nothing left to play -- the chapter that just
+  // finished had no next-chapter URL to advance to (fired natively; see
+  // NativeTtsPlugin.kt's maybeAutoAdvance()).
+  private handlePlaybackEnded() {
+    this.chunkIndex = this.chunks.length;
+    this.setState("ended");
+    this.callbacks.onChapterEnd?.();
   }
 }

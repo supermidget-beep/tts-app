@@ -9,9 +9,38 @@
       <h1>Chapter 1</h1>
       <p>
         This is the first fixture chapter used by the screen-off emulator
-        test in .github/workflows/build-android.yml. It exists only so the
-        app has something to extract and read; the content itself isn't
-        meaningful.
+        test in .github/workflows/build-android.yml. Its content is
+        deliberately long -- several paragraphs of plain, uninteresting
+        text -- so that reading it aloud at a normal speech rate takes a
+        comfortably long time, long enough that the test's "turn the
+        screen off" step always finishes well before this chapter does.
+        Without that margin, a short fixture chapter could finish and
+        auto-advance to the next one before the screen even turns off,
+        which would make this test pass without ever actually exercising
+        the screen-off behavior it exists to check.
+      </p>
+      <p>
+        The exact words here don't matter at all; only their number does.
+        Each paragraph repeats similar, simple sentences so the total word
+        count stays predictable across edits, rather than depending on
+        anyone counting by hand. A real reader would find this quite
+        repetitive and more than a little dull, but nothing here is meant
+        to be read by a person -- it only needs to keep Android's
+        text-to-speech engine busy long enough for an automated test to
+        reliably turn the screen off first and confirm that, before
+        moving on to see whether the app still fetches and reads the next
+        chapter anyway.
+      </p>
+      <p>
+        So this paragraph, like the ones before it, just keeps going for a
+        while longer, adding more ordinary words to the total without
+        saying anything of substance, purely to pad out how long the
+        synthesized speech for this chapter takes to finish playing from
+        start to end on a typical device, whether that device is a real
+        phone or, as in this particular case, a software-emulated Android
+        virtual device running inside a continuous integration workflow
+        on a shared, general-purpose cloud runner that is not especially
+        fast.
       </p>
     </article>
     <p><a href="http://10.0.2.2:8123/chapter2.html" rel="next">Next Chapter</a></p>

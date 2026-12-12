@@ -67,10 +67,17 @@ export function Reader() {
         // playbackState directly -- it doesn't need to be set here too.
       },
       onParagraphChange: setCurrentParagraph,
-      onChapterEnd: () => {
-        const nextUrl = chapterRef.current?.nextUrl;
-        if (nextUrl) void loadChapter(nextUrl, { autoplay: true });
-      },
+      // Fires only once there's truly no next chapter to advance to --
+      // advancing to one that exists is handled natively now (see
+      // NativeTtsPlugin.kt and onChapterAdvanced below), so there's
+      // nothing to fetch here; this chapter's own state already shows
+      // the end correctly via playbackState.
+      onChapterEnd: () => {},
+      // Native has already fetched and started speaking this chapter on
+      // its own (see NativeTtsPlugin.kt) -- this just syncs this
+      // component's state/storage to match, via the same path a
+      // JS-triggered loadChapter() uses after its own fetch.
+      onChapterAdvanced: (data) => void applyChapterData(data, {}),
       onError: (message) => setError(message),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -124,45 +131,59 @@ export function Reader() {
     };
   }, []);
 
+  // Updates this component's own state/storage (React state, book
+  // history/position, table-of-contents fetch) to match an
+  // already-fetched chapter -- shared by loadChapter() (after its own
+  // JS-triggered fetch) and the onChapterAdvanced callback above (after
+  // native code fetches a chapter on its own; see NativeTtsPlugin.kt).
+  // Deliberately doesn't touch controllerRef/TtsController -- loadChapter
+  // still needs to call loadParagraphs()+play() itself since IT'S the
+  // one starting playback from scratch, whereas a native auto-advance
+  // has already started speaking the new chapter by the time its event
+  // arrives, and TtsController already syncs its own bookkeeping to
+  // match internally (handleChapterAdvanced in tts.ts).
+  const applyChapterData = useCallback(async (data: ChapterData, opts: { isBack?: boolean }) => {
+    chapterRef.current = data;
+    setChapter(data);
+    setCurrentParagraph(0);
+
+    const knownBookId = bookIdRef.current;
+    const book = knownBookId
+      ? ((await updateBookPosition(knownBookId, data.sourceUrl, data.title, { isBack: opts.isBack })) ??
+        (await upsertBookFromChapter(data)))
+      : await upsertBookFromChapter(data);
+    bookIdRef.current = book.id;
+    setChapters(book.chapters);
+    setHistory(book.history);
+
+    if (data.tocUrl && !book.chapters) {
+      fetchToc(data.tocUrl)
+        .then((toc) => {
+          if (toc.chapters.length > 0) {
+            setChapters(toc.chapters);
+            void saveBookChapters(book.id, toc.chapters);
+          }
+        })
+        .catch(() => {
+          // Table of contents is a nice-to-have; ignore failures.
+        });
+    }
+  }, []);
+
   const loadChapter = useCallback(async (url: string, opts: { autoplay: boolean; isBack?: boolean }) => {
     setLoading(true);
     setError(null);
     try {
       const data = await fetchChapter(url);
-      chapterRef.current = data;
-      setChapter(data);
-      setCurrentParagraph(0);
-
-      const knownBookId = bookIdRef.current;
-      const book = knownBookId
-        ? ((await updateBookPosition(knownBookId, data.sourceUrl, data.title, { isBack: opts.isBack })) ??
-          (await upsertBookFromChapter(data)))
-        : await upsertBookFromChapter(data);
-      bookIdRef.current = book.id;
-      setChapters(book.chapters);
-      setHistory(book.history);
-
-      controllerRef.current?.loadParagraphs(data.paragraphs, 0);
+      await applyChapterData(data, { isBack: opts.isBack });
+      controllerRef.current?.loadParagraphs(data.paragraphs, data.nextUrl, 0);
       if (opts.autoplay) controllerRef.current?.play();
-
-      if (data.tocUrl && !book.chapters) {
-        fetchToc(data.tocUrl)
-          .then((toc) => {
-            if (toc.chapters.length > 0) {
-              setChapters(toc.chapters);
-              void saveBookChapters(book.id, toc.chapters);
-            }
-          })
-          .catch(() => {
-            // Table of contents is a nice-to-have; ignore failures.
-          });
-      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyChapterData]);
 
   const loadedInitialUrlRef = useRef<string | null>(null);
   useEffect(() => {

@@ -32,6 +32,33 @@ wait_for_log() {
   return 1
 }
 
+# Like wait_for_log, but also requires the match to appear *after* the
+# SCREEN_OFF_MARKER line this script writes right before turning the
+# screen off. A plain "did this show up somewhere in the buffer" check
+# isn't actually proof of anything screen-off-specific: an earlier,
+# too-short-lived version of this test used a tiny one-paragraph fixture
+# chapter whose TTS finished and auto-advanced to chapter2 in about two
+# seconds -- faster than the handful of seconds it takes this script to
+# even confirm the screen is asleep -- so it "passed" without the
+# screen-off path ever actually running. Requiring the match's log line
+# to come strictly after the marker's rules that out regardless of how
+# fast any given chapter's TTS turns out to be.
+wait_for_log_after_marker() {
+  local timeout_s="$1" pattern="$2" waited=0
+  while (( waited < timeout_s )); do
+    local log marker_line match_line
+    log=$(adb logcat -d -s "$TAG:*" 2>/dev/null)
+    marker_line=$(grep -n "SCREEN_OFF_MARKER" <<<"$log" | head -1 | cut -d: -f1)
+    match_line=$(grep -n "$pattern" <<<"$log" | head -1 | cut -d: -f1)
+    if [[ -n "$marker_line" && -n "$match_line" && "$match_line" -gt "$marker_line" ]]; then
+      return 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  return 1
+}
+
 dump_diagnostics() {
   echo "::group::Diagnostics: is the app's process even alive, and did it crash?"
   adb shell pidof com.supermidget.wuxiareader || echo "(no matching process -- the app isn't running)"
@@ -62,14 +89,15 @@ echo "::endgroup::"
 
 adb logcat -c
 echo "::group::Turning the screen off"
+adb shell log -t "$TAG" "SCREEN_OFF_MARKER"
 adb shell input keyevent 26
 sleep 1
 adb shell dumpsys power | grep -i mWakefulness || true
 echo "::endgroup::"
 
-echo "Waiting (up to 90s) for chapter1's (short) TTS to finish and auto-advance to fetch chapter2, entirely with the screen off..."
+echo "Waiting (up to 150s) for chapter1's TTS to finish and auto-advance to fetch chapter2, strictly after the screen was turned off..."
 SCREEN_OFF_RESULT=1
-if wait_for_log 90 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
+if wait_for_log_after_marker 150 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
   SCREEN_OFF_RESULT=0
 fi
 
@@ -87,7 +115,7 @@ if [ "$SCREEN_OFF_RESULT" -eq 0 ]; then
 fi
 
 echo "chapter2 was NOT fetched while the screen was off. Checking whether it loads now that the screen is back on, to tell a screen-off-specific failure apart from auto-advance simply needing more time than this test gave it..."
-if wait_for_log 60 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
+if wait_for_log 90 "LOAD_OK http://$FIXTURE_HOST/chapter2.html"; then
   echo "FAIL: chapter2 only loaded after the screen came back on -- the screen-off case specifically is still broken."
 else
   echo "FAIL (inconclusive): chapter2 never loaded even with the screen on. Either TTS never completed on this emulator (check the diagnostics below for whether it's even running), or it just needs more time than this test allows for."

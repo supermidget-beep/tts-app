@@ -66,28 +66,48 @@ site specifically doesn't work there.
   - `PlaybackService.kt` / `PlaybackServicePlugin.kt` — a foreground
     service + partial wake lock, started while TTS is playing and stopped
     otherwise (`src/lib/playbackService.ts`, wired up in `Reader.tsx`).
-    Without this, Android suspends/throttles the app once the screen
-    turns off and the device goes idle (Doze), which would stall chapter
-    fetches and TTS between chunks; this is the same mechanism every
-    music/podcast app uses to keep playing with the screen off. It does
-    **not** survive the app being swiped away from recents — that
+    Without this, Android suspends/throttles the app's *process* once the
+    screen turns off and the device goes idle (Doze), which would stall
+    chapter fetches and TTS between chunks; this is the same mechanism
+    every music/podcast app uses to keep playing with the screen off. It
+    does **not** survive the app being swiped away from recents — that
     destroys the Activity, and with it the WebView all of this app's
     extraction/TTS-driving logic runs in, which no foreground service can
-    keep alive on its own. Combined with a window-detached extractor
-    `WebView` (see `ChapterExtractorPlugin.kt` above), this is now
-    verified by the `screen-off-emulator-test` CI job to actually fetch
-    and extract the next chapter with the screen genuinely asleep (not
-    just kept on) — see "Getting the app onto your phone" below. As a
-    second line of defense (and because that CI check only covers one
-    emulator/Android version), `PlaybackServicePlugin.kt` also has
-    `setKeepScreenOn()`, which sets/clears
-    `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` in lockstep with
-    `TtsSettings.keepScreenOn` (default **on**) AND the playing/not-
-    playing state together, driven from `Reader.tsx`. It's a "Keep
+    keep alive on its own.
+  - A real gap this uncovered: a foreground service and wake lock exempt
+    the app's *process* from being suspended, but not its *main WebView*
+    from Chromium's own, separate throttling of a page once its window
+    is no longer visible (screen off) — independent of any wake lock.
+    Audio already mid-chapter keeps playing fine either way, since a
+    whole chapter's remaining words are handed to the TTS engine's own
+    queue in one batch up front (see `NativeTtsPlugin.kt` above), but
+    *advancing to the next chapter* used to require a fresh JS-driven
+    fetch when the current one ended -- exactly the kind of new work a
+    throttled WebView won't reliably get to. `NativeTtsPlugin.kt` fixes
+    this by handling that handoff natively instead: every `speakChunks()`
+    call also carries the chapter's own next-chapter URL, and when the
+    batch's last utterance finishes, native code extracts that next
+    chapter itself (via `ChapterExtractor.kt`, the same window-detached,
+    screen-off-proof logic `ChapterExtractorPlugin.kt` uses for
+    JS-triggered extraction) and queues its speech directly, with no
+    round trip through JS at all. This is the *only* auto-advance path
+    now (used whether the screen is on or off, not just a fallback), with
+    JS finding out afterward via a `chapterAdvanced` event to sync its
+    own UI/history/storage state. One trade-off: live per-word
+    highlighting only tracks chunks a `speakChunks()` call from JS itself
+    queued, so it resets to the chapter's start across a native-driven
+    advance rather than following every word -- cosmetic only, not a
+    playback gap. This is what the `screen-off-emulator-test` CI job (see
+    "Getting the app onto your phone" below) exists to verify end to end.
+  - `PlaybackServicePlugin.kt` also has `setKeepScreenOn()`, which
+    sets/clears `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` in
+    lockstep with `TtsSettings.keepScreenOn` (default **on**) and the
+    playing/not-playing state, driven from `Reader.tsx`. It's a "Keep
     screen on while playing" checkbox in the player bar, not an automatic
-    fallback — on a device where the above still isn't enough, leaving it
-    on keeps the screen awake (and thus unthrottled) for as long as TTS
-    is actually playing, turning off once it stops (paused,
+    fallback — on a device where the native auto-advance above still
+    isn't enough for some reason, leaving it on keeps the screen awake
+    (and thus unthrottled by anything, belt-and-suspenders) for as long
+    as TTS is actually playing, turning off once it stops (paused,
     manually stopped, or the sleep timer firing).
 
 ## Getting the app onto your phone
@@ -154,23 +174,37 @@ edit/run/debug loop on an emulator or physical device.
   waiting out a challenge's own delay, typically a few seconds), so
   opening a chapter is slower than the backend-fetch approach when a site
   *isn't* protected.
+- Live per-word highlighting (the current chunk's text) only tracks
+  chunks a `speakChunks()` call from the app's own JS actually queued --
+  see `NativeTtsPlugin.kt` above. Across a chapter that native code
+  auto-advanced to on its own, highlighting resets to that chapter's
+  start rather than following along word by word, until the next time
+  playback is paused, skipped, or jumped. The chapter and audio
+  themselves are always correct either way; this is cosmetic only.
 - Pausing playback can't resume mid-sentence — it resumes from the start
   of the current chunk (a word or small group of words, configurable from
   the player bar), the same granularity as the web app.
-- Auto-advance with the screen genuinely off/locked is covered by the
-  `screen-off-emulator-test` CI job (see above) and passes there, but
-  that's one emulator/Android version, not every real device out in the
-  wild. "Keep screen on while playing" in the player bar (on by default)
-  is there in case a given device still struggles with it — turning it
-  on suppresses the screen's own auto-timeout for as long as TTS is
-  actually playing (see the `setKeepScreenOn()` note on
+- Auto-advance with the screen genuinely off/locked is handled natively
+  (see `NativeTtsPlugin.kt` above) and covered by the
+  `screen-off-emulator-test` CI job, but that's one emulator/Android
+  version, not every real device out in the wild. An earlier version of
+  that CI job could pass without genuinely testing this at all -- its
+  fixture chapter was short enough that auto-advance could race ahead of
+  the "turn the screen off" step entirely and finish first; the job now
+  writes a marker right before turning the screen off and requires the
+  next chapter's fetch to show up strictly after it in the log, which
+  can't pass on that race. "Keep screen on while playing" in the player
+  bar (on by default) is there in case a given device still struggles
+  with the native path above for some reason — turning it on suppresses
+  the screen's own auto-timeout for as long as TTS is actually playing
+  (see the `setKeepScreenOn()` note on
   `PlaybackService.kt`/`PlaybackServicePlugin.kt` above), so the screen
-  stays on (not truly off) rather than risk stalling; turning it off
-  lets the screen sleep normally and relies entirely on the CI-verified
-  path above. Manually pressing the phone's power button to lock it
-  still turns the screen off regardless of this setting, and auto-advance
-  may not survive that. Either way, this only lasts as long as the app
-  itself is open (not swiped away from recents).
+  stays on (not truly off) rather than risk stalling; turning it off lets
+  the screen sleep normally and relies entirely on the native path.
+  Manually pressing the phone's power button to lock it still turns the
+  screen off regardless of this setting, and auto-advance may not
+  survive that. Either way, this only lasts as long as the app itself is
+  open (not swiped away from recents).
 - The sleep timer (player bar) counts down in real wall-clock time once
   set, independent of pausing/resuming in between, and stops TTS
   (`TtsController.stop()`) when it fires — the screen is then free to
