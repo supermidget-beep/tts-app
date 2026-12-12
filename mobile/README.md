@@ -92,7 +92,14 @@ network-restricted environments) — it's built by
 [`.github/workflows/build-android.yml`](../.github/workflows/build-android.yml)
 on GitHub's own runners instead, which produces a downloadable **debug**
 APK (not signed for release/Play Store — fine for installing directly on
-your own phone).
+your own phone). The same workflow also runs a `screen-off-emulator-test`
+job on a macOS runner (the only GitHub-hosted runner with a hardware-
+accelerated Android emulator) that boots an emulator, shares a tiny
+fixture chapter into the app, turns the emulated screen off, and checks
+`adb logcat` for evidence that auto-advance fetched the next chapter
+anyway -- an automated check for the screen-off behavior described in
+`PlaybackService.kt`/`ChapterExtractorPlugin.kt` above, so that doesn't
+have to be verified by hand on a real phone every time.
 
 1. In this repo on GitHub, go to **Actions → Build Android APK** and open
    the latest successful run (it runs automatically on every push that

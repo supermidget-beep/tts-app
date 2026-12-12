@@ -64,3 +64,95 @@ jobs:
           name: wuxia-reader-debug-apk
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  # Verifies the screen-off auto-advance fix (ChapterExtractorPlugin's
+  # window-detached WebView, PlaybackService's wake lock + foreground
+  # service, and the FLAG_KEEP_SCREEN_ON fallback) actually works, instead
+  # of relying entirely on manual device testing for a bug this hard to
+  # reproduce reliably by hand. macOS runners are used specifically
+  # because GitHub's standard Linux runners have no hardware-accelerated
+  # virtualization (no /dev/kvm), which makes the Android emulator
+  # impractically slow there; macOS runners support HVF-backed
+  # acceleration out of the box.
+  screen-off-emulator-test:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wuxia-reader-debug-apk
+          path: apk
+
+      # Serves the two fixture chapter pages (mobile/android/ci-fixtures/)
+      # over plain HTTP, reachable from inside the emulator at
+      # 10.0.2.2:8123 -- the emulator's standard alias for the host's
+      # loopback interface. android:usesCleartextTraffic="true" is what
+      # lets the app's extractor WebView actually load a plain-http URL
+      # (Android blocks cleartext by default for apps targeting API 28+).
+      - name: Serve the fixture chapter pages
+        run: |
+          cd mobile/android/ci-fixtures
+          python3 -m http.server 8123 &
+          sleep 1
+
+      - name: Verify auto-advance fetches the next chapter with the screen off
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -e
+            adb wait-for-device
+            adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
+            adb install -r apk/app-debug.apk
+            adb shell pm grant com.supermidget.wuxiareader android.permission.POST_NOTIFICATIONS || true
+
+            echo "::group::Cold-start share of chapter1 (autoplay)"
+            adb shell am start -a android.intent.action.SEND -t text/plain \
+              --es android.intent.extra.TEXT "http://10.0.2.2:8123/chapter1.html" \
+              -n com.supermidget.wuxiareader/.MainActivity
+            sleep 15
+            adb logcat -d -s WuxiaExtract:* || true
+            echo "::endgroup::"
+
+            adb logcat -c
+            echo "::group::Turning the screen off"
+            adb shell input keyevent 26
+            sleep 1
+            adb shell dumpsys power | grep -i mWakefulness || true
+            echo "::endgroup::"
+
+            echo "Waiting for chapter1's (short) TTS to finish and auto-advance to fetch chapter2, entirely with the screen off..."
+            sleep 25
+
+            adb logcat -d -s WuxiaExtract:* > screen_off_log.txt || true
+            echo "::group::Log captured while the screen was off"
+            cat screen_off_log.txt
+            echo "::endgroup::"
+
+            adb shell input keyevent 26
+            sleep 1
+
+            if grep -q "LOAD_OK http://10.0.2.2:8123/chapter2.html" screen_off_log.txt; then
+              echo "PASS: chapter2 was fetched and extracted while the screen was off."
+              exit 0
+            fi
+
+            echo "chapter2 was NOT fetched while the screen was off. Checking whether it loads now that the screen is back on, to tell a screen-off-specific failure apart from TTS/auto-advance not working on this emulator at all..."
+            sleep 15
+            adb logcat -d -s WuxiaExtract:* > screen_on_log.txt || true
+            echo "::group::Log captured after turning the screen back on"
+            cat screen_on_log.txt
+            echo "::endgroup::"
+
+            if grep -q "LOAD_OK http://10.0.2.2:8123/chapter2.html" screen_on_log.txt; then
+              echo "FAIL: chapter2 only loaded after the screen came back on -- the screen-off case specifically is still broken."
+            else
+              echo "FAIL (inconclusive): chapter2 never loaded even with the screen on -- check whether this emulator image's TTS engine is the issue rather than the screen-off fix itself."
+            fi
+            exit 1

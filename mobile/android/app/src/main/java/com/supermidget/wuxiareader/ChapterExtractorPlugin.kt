@@ -3,6 +3,7 @@ package com.supermidget.wuxiareader
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -32,6 +33,12 @@ private const val OVERALL_TIMEOUT_MS = 25000L
 // otherwise-equivalent mobile Chrome UA that doesn't carry that marker.
 private const val MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+// Grep-able in `adb logcat` -- used by the CI screen-off emulator test
+// (see .github/workflows/build-android.yml) to verify a chapter fetch
+// actually completed while the device's screen was off, without relying
+// on Capacitor's own (undocumented, version-dependent) console-to-logcat
+// forwarding.
+private const val LOG_TAG = "WuxiaExtract"
 
 @CapacitorPlugin(name = "ChapterExtractor")
 class ChapterExtractorPlugin : Plugin() {
@@ -109,12 +116,15 @@ class ChapterExtractorPlugin : Plugin() {
                     mainHandler.post {
                         cleanup()
                         if (rawResult == null || rawResult == "null") {
+                            Log.w(LOG_TAG, "LOAD_FAIL $url (no data)")
                             call.reject("Extraction returned no data")
                             return@post
                         }
                         try {
                             call.resolve(JSObject(rawResult))
+                            Log.i(LOG_TAG, "LOAD_OK $url")
                         } catch (e: Exception) {
+                            Log.w(LOG_TAG, "LOAD_FAIL $url (parse error: ${e.message})")
                             call.reject("Failed to parse extraction result: ${e.message}")
                         }
                     }
@@ -124,6 +134,7 @@ class ChapterExtractorPlugin : Plugin() {
                 if (finished) return@Runnable
                 finished = true
                 cleanup()
+                Log.w(LOG_TAG, "LOAD_FAIL $url (timed out)")
                 call.reject("Timed out loading the page")
             }
 
@@ -156,11 +167,13 @@ class ChapterExtractorPlugin : Plugin() {
                     mainHandler.removeCallbacks(stableRunnable)
                     mainHandler.removeCallbacks(timeoutRunnable)
                     cleanup()
+                    Log.w(LOG_TAG, "LOAD_FAIL $url (${error?.description ?: "unknown error"})")
                     call.reject("Failed to load the page: ${error?.description ?: "unknown error"}")
                 }
             }
 
             mainHandler.postDelayed(timeoutRunnable, OVERALL_TIMEOUT_MS)
+            Log.i(LOG_TAG, "START_LOAD $url")
             webView.loadUrl(url)
         }
     }
