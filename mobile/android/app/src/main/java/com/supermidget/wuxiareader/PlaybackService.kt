@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 // A minimal foreground service whose only job is to keep this app's
@@ -45,27 +46,49 @@ class PlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
+        try {
+            createChannel()
+        } catch (e: Throwable) {
+            Log.w("PlaybackService", "Failed to create the notification channel", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val title = intent?.getStringExtra("title") ?: "Wuxia Reader"
-        val subtitle = intent?.getStringExtra("subtitle") ?: "Reading"
-        val notification = buildNotification(title, subtitle)
+        // This service exists purely to make background playback *better*
+        // (screen off, un-throttled); it must never be able to make
+        // playback *worse*. Any exception thrown here runs on the main
+        // thread as part of normal Service dispatch, uncaught -- which
+        // crashes the whole app, not just this feature -- so every path
+        // below is best-effort: on any failure, TTS keeps working via
+        // NativeTtsPlugin same as always, just without the screen-off
+        // guarantee this service is meant to add.
+        try {
+            val title = intent?.getStringExtra("title") ?: "Wuxia Reader"
+            val subtitle = intent?.getStringExtra("subtitle") ?: "Reading"
+            val notification = buildNotification(title, subtitle)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Throwable) {
+            Log.w("PlaybackService", "Failed to start as a foreground service", e)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
-        val lock = wakeLock ?: run {
-            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-            powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WuxiaReader:PlaybackWakeLock").apply {
-                setReferenceCounted(false)
-            }.also { wakeLock = it }
+        try {
+            val lock = wakeLock ?: run {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WuxiaReader:PlaybackWakeLock").apply {
+                    setReferenceCounted(false)
+                }.also { wakeLock = it }
+            }
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        } catch (e: Throwable) {
+            Log.w("PlaybackService", "Failed to acquire the playback wake lock", e)
         }
-        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
 
         return START_NOT_STICKY
     }
