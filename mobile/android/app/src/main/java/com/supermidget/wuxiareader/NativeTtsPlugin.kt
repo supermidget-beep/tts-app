@@ -69,7 +69,21 @@ private const val DEFAULT_WORDS_PER_CHUNK = 5
 // screen is on or off, so it's the only path now; JS finds out about it
 // after the fact via the chapterAdvanced event, to update its own
 // UI/history/storage state, and via playbackEnded once there's truly no
-// next chapter to advance to. One upshot: per-word highlighting only
+// next chapter to advance to.
+//
+// That extraction used to only ever start once the current chapter's
+// very last utterance finished, which meant a real (if usually short)
+// gap in audio every single chapter boundary while the next chapter got
+// fetched and parsed. prefetchNext() now starts that same extraction as
+// soon as the next chapter's url is known at all -- right when the
+// current one starts, not when it ends -- so by the time
+// maybeAutoAdvance() actually needs it, it's normally already sitting in
+// prefetchResult and can be used immediately with no wait. A prefetch
+// that hasn't finished yet (a short chapter, a slow fetch, or the first
+// chapter of a session) just falls back to fetching fresh, exactly as
+// before.
+//
+// One upshot: per-word highlighting only
 // tracks chunks a speakChunks() call from JS itself queued -- chunks
 // queued by a native auto-advance use their own ids, so the chapter
 // *changing* is always correct, but live word-by-word highlighting
@@ -111,6 +125,23 @@ class NativeTtsPlugin : Plugin() {
     // skipped, jumped, or changed a setting in the meantime), so a slow
     // or stale extraction can't resurrect itself over newer playback.
     private var generation = 0
+
+    // A chapter fetched ahead of time, while the current one is still
+    // playing, so the real advance at end-of-chapter can skip the fetch
+    // entirely instead of paying for it right when audio needs to keep
+    // going. Kicked off by prefetchNext() as soon as pendingNextUrl is
+    // set to a fresh value -- from speakChunks() (the moment a chapter
+    // starts) and from a successful advance's own result (the moment the
+    // chapter after that one becomes known) -- rather than waiting for
+    // the current chapter to actually finish. Chapter extraction (a
+    // detached WebView) and TTS playback (the speech engine's own queue)
+    // are independent subsystems, so this runs fully in parallel with
+    // whatever's currently being spoken; a multi-minute chapter gives a
+    // few-second extraction a huge head start. Only one url is ever
+    // tracked at a time, since pendingNextUrl only ever points at the one
+    // chapter directly after whatever's playing.
+    private var prefetchUrl: String? = null
+    private var prefetchResult: JSObject? = null
 
     override fun load() {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -243,6 +274,73 @@ class NativeTtsPlugin : Plugin() {
         return chunks
     }
 
+    // Starts fetching `url` in the background right away, as soon as
+    // it's known to be next -- not gated on any TTS event -- so it's
+    // normally already done well before maybeAutoAdvance() actually
+    // needs it. A no-op if this url is already the one being (or having
+    // been) prefetched, so repeated calls with the same pendingNextUrl
+    // (e.g. a setting change mid-chapter) don't restart the fetch.
+    private fun prefetchNext(url: String?) {
+        if (url == null || url == prefetchUrl) return
+        prefetchUrl = url
+        prefetchResult = null
+        val myGeneration = generation
+        Log.i(LOG_TAG, "PREFETCH_START url=$url generation=$myGeneration")
+        extractor.extractChapter(url) { result, _ ->
+            mainHandler.post {
+                // Same staleness guard as maybeAutoAdvance's own
+                // extraction: drop a prefetch that's no longer wanted
+                // (superseded by a newer one, or playback moved on)
+                // instead of caching it.
+                if (myGeneration != generation || prefetchUrl != url) return@post
+                prefetchResult = result
+                Log.i(LOG_TAG, "PREFETCH_READY url=$url hit=${result != null}")
+            }
+        }
+    }
+
+    // Shared by both of maybeAutoAdvance()'s paths -- a prefetch cache
+    // hit (synchronous, near-instant) and a fresh extraction (the
+    // fallback for a prefetch miss, or the async completion of one) --
+    // so queuing the next chapter's speech and notifying JS happens
+    // identically either way.
+    private fun applyAdvance(url: String, result: JSObject?, error: String?) {
+        try {
+            if (result == null) {
+                val data = JSObject()
+                data.put("message", error ?: "Failed to load the next chapter")
+                notifyListeners("autoAdvanceError", data)
+                return
+            }
+            val paragraphsJson = result.getJSONArray("paragraphs")
+            val paragraphs = (0 until paragraphsJson.length()).map { paragraphsJson.getString(it) }
+            val chunkTexts = splitIntoChunks(paragraphs, lastWordsPerChunk)
+            if (chunkTexts.isEmpty()) {
+                val data = JSObject()
+                data.put("message", "The next chapter had no readable text")
+                notifyListeners("autoAdvanceError", data)
+                return
+            }
+            val chunks = chunkTexts.map { nextNativeId() to it }
+            if (!queueChunks(chunks, lastRate, lastPitch, lastVoiceIndex)) {
+                val data = JSObject()
+                data.put("message", "Failed to queue speech for the next chapter")
+                notifyListeners("autoAdvanceError", data)
+                return
+            }
+            pendingNextUrl = result.getString("nextUrl")
+            lastUtteranceId = chunks.last().first
+            Log.i(LOG_TAG, "AUTO_ADVANCED url=$url newPendingNextUrl=$pendingNextUrl newLastUtteranceId=$lastUtteranceId")
+            notifyListeners("chapterAdvanced", result)
+            prefetchNext(pendingNextUrl)
+        } catch (e: Throwable) {
+            Log.w(LOG_TAG, "Native auto-advance failed: ${e.message}")
+            val data = JSObject()
+            data.put("message", "Failed to process the next chapter: ${e.message}")
+            notifyListeners("autoAdvanceError", data)
+        }
+    }
+
     // Called when the last utterance of the current batch finishes --
     // see the class comment for why this lives here instead of JS. Not
     // wrapped in speakChunks' own PluginCall; this isn't a response to
@@ -250,12 +348,27 @@ class NativeTtsPlugin : Plugin() {
     // the chapter it's finishing already resolved.
     private fun maybeAutoAdvance() {
         val url = pendingNextUrl
-        Log.i(LOG_TAG, "MAYBE_AUTO_ADVANCE pendingNextUrl=$url generation=$generation")
+        Log.i(LOG_TAG, "MAYBE_AUTO_ADVANCE pendingNextUrl=$url generation=$generation prefetchUrl=$prefetchUrl prefetchHit=${prefetchResult != null}")
         if (url == null) {
             notifyListeners("playbackEnded", JSObject())
             return
         }
         pendingNextUrl = null
+        if (prefetchUrl == url && prefetchResult != null) {
+            // The common case: the lookahead fetch already finished
+            // while this chapter was still playing, so the next
+            // chapter's audio can start with no network/extraction wait
+            // at all.
+            val cached = prefetchResult
+            prefetchUrl = null
+            prefetchResult = null
+            applyAdvance(url, cached, null)
+            return
+        }
+        // Fallback: the prefetch hasn't finished yet (a short chapter, a
+        // slow fetch, or the very first chapter of a session, which has
+        // no lookahead to have started from). Same extraction call as
+        // before prefetching existed, just not the common path anymore.
         val myGeneration = generation
         extractor.extractChapter(url) { result, error ->
             mainHandler.post {
@@ -269,45 +382,7 @@ class NativeTtsPlugin : Plugin() {
                     Log.i(LOG_TAG, "AUTO_ADVANCE_STALE url=$url myGeneration=$myGeneration generation=$generation")
                     return@post
                 }
-                // Captured into a local val so it smart-casts cleanly to
-                // non-null below -- `result` is itself already a val
-                // (a lambda parameter), but Kotlin won't always smart-
-                // cast a captured-across-lambdas val, so this sidesteps
-                // that rather than relying on it.
-                val chapterResult = result
-                try {
-                    if (chapterResult == null) {
-                        val data = JSObject()
-                        data.put("message", error ?: "Failed to load the next chapter")
-                        notifyListeners("autoAdvanceError", data)
-                        return@post
-                    }
-                    val paragraphsJson = chapterResult.getJSONArray("paragraphs")
-                    val paragraphs = (0 until paragraphsJson.length()).map { paragraphsJson.getString(it) }
-                    val chunkTexts = splitIntoChunks(paragraphs, lastWordsPerChunk)
-                    if (chunkTexts.isEmpty()) {
-                        val data = JSObject()
-                        data.put("message", "The next chapter had no readable text")
-                        notifyListeners("autoAdvanceError", data)
-                        return@post
-                    }
-                    val chunks = chunkTexts.map { nextNativeId() to it }
-                    if (!queueChunks(chunks, lastRate, lastPitch, lastVoiceIndex)) {
-                        val data = JSObject()
-                        data.put("message", "Failed to queue speech for the next chapter")
-                        notifyListeners("autoAdvanceError", data)
-                        return@post
-                    }
-                    pendingNextUrl = chapterResult.getString("nextUrl")
-                    lastUtteranceId = chunks.last().first
-                    Log.i(LOG_TAG, "AUTO_ADVANCED url=$url newPendingNextUrl=$pendingNextUrl newLastUtteranceId=$lastUtteranceId")
-                    notifyListeners("chapterAdvanced", chapterResult)
-                } catch (e: Throwable) {
-                    Log.w(LOG_TAG, "Native auto-advance failed: ${e.message}")
-                    val data = JSObject()
-                    data.put("message", "Failed to process the next chapter: ${e.message}")
-                    notifyListeners("autoAdvanceError", data)
-                }
+                applyAdvance(url, result, error)
             }
         }
     }
@@ -347,6 +422,10 @@ class NativeTtsPlugin : Plugin() {
             pendingNextUrl = nextUrl
             lastUtteranceId = parsed.lastOrNull()?.first
             Log.i(LOG_TAG, "SPEAK_CHUNKS generation=$generation pendingNextUrl=$pendingNextUrl lastUtteranceId=$lastUtteranceId chunkCount=${parsed.size}")
+            // Start looking ahead to the chapter after this one
+            // immediately, rather than waiting for this one to finish --
+            // see prefetchNext()'s own comment.
+            prefetchNext(pendingNextUrl)
             if (queueChunks(parsed, rate, pitch, voiceIndex)) call.resolve() else call.reject("Failed to queue speech")
         }
     }
@@ -356,6 +435,8 @@ class NativeTtsPlugin : Plugin() {
         mainHandler.post {
             generation += 1
             pendingNextUrl = null
+            prefetchUrl = null
+            prefetchResult = null
             Log.i(LOG_TAG, "STOP generation=$generation")
             tts?.stop()
             call.resolve()
