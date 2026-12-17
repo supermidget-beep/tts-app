@@ -31,6 +31,16 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
+            <!-- wuxiareader://open?book=..., wuxiareader://next, etc.
+                 BROWSABLE so a tapped link in a chat, note or browser
+                 can open the app. See src/lib/deepLink.ts. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="wuxiareader" />
+            </intent-filter>
+
         </activity>
 
         <provider

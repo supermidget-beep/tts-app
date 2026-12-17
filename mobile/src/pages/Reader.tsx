@@ -5,6 +5,7 @@ import { TtsController, getVoices, type PlaybackState, type SpeechSynthesisVoice
 import {
   cacheChapter,
   getCachedChapter,
+  pruneCachedChaptersBehind,
   saveBookChapters,
   updateBookPosition,
   upsertBookFromChapter,
@@ -13,6 +14,7 @@ import {
 import { startPlaybackService, stopPlaybackService, setKeepScreenOn } from "../lib/playbackService";
 import { useTtsSettings } from "../lib/useTtsSettings";
 import { PlayerBar } from "../components/PlayerBar";
+import { BackIcon } from "../components/Icons";
 
 export function Reader() {
   const [searchParams] = useSearchParams();
@@ -166,8 +168,9 @@ export function Reader() {
     // offline too, on top of whatever an explicit preload (lib/offline.ts,
     // Library.tsx) already cached -- covers both loadChapter()'s own
     // fetch and a native auto-advance's chapterAdvanced event, since
-    // both funnel through here.
-    void cacheChapter(book.id, data);
+    // both funnel through here. Then frees this book's chapters that are
+    // now well behind the reader (see pruneCachedChaptersBehind).
+    void cacheChapter(book.id, data).then(() => pruneCachedChaptersBehind(book, data.sourceUrl));
 
     if (data.tocUrl && !book.chapters) {
       fetchToc(data.tocUrl)
@@ -201,16 +204,19 @@ export function Reader() {
     }
   }, [applyChapterData]);
 
-  const loadedInitialUrlRef = useRef<string | null>(null);
+  // A link from outside the app (share, wuxiareader://) carries a `t`
+  // stamp, so it counts as a new request even when it names the chapter
+  // that's already open.
+  const requestKey = `${initialUrl ?? ""}|${searchParams.get("t") ?? ""}`;
+  const loadedRequestRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialUrl || loadedInitialUrlRef.current === initialUrl) return;
-    loadedInitialUrlRef.current = initialUrl;
+    if (!initialUrl || loadedRequestRef.current === requestKey) return;
+    loadedRequestRef.current = requestKey;
     void loadChapter(initialUrl, { autoplay: autoplayParam });
-    // Only run for the URL we mounted with; subsequent chapter changes go
-    // through loadChapter() directly (they don't touch the route, so this
-    // won't re-fire for them).
+    // Only runs for route changes; chapter changes from inside the
+    // reader go through loadChapter() directly and don't touch the route.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialUrl]);
+  }, [requestKey]);
 
   useEffect(() => {
     paragraphRefs.current[currentParagraph]?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -227,22 +233,26 @@ export function Reader() {
   return (
     <div className="page reader-page">
       <header className="reader-header">
-        <button type="button" className="back-link" onClick={() => navigate("/")}>
-          ← Library
+        <button
+          type="button"
+          className="circle-btn"
+          onClick={() => navigate("/")}
+          aria-label="Back to library"
+        >
+          <BackIcon />
         </button>
         {history.length > 0 && (
           <button
             type="button"
             className="history-back"
             aria-label="Go back to previous chapter"
-            title="Go back to previous chapter"
             onClick={() => {
               const target = history[history.length - 1];
               const wasPlaying = playbackState === "playing";
               void loadChapter(target.url, { autoplay: wasPlaying, isBack: true });
             }}
           >
-            ↩ Back
+            Previous
           </button>
         )}
         {chapters && chapters.length > 0 && (
@@ -263,7 +273,14 @@ export function Reader() {
         )}
       </header>
 
-      {loading && <p className="status">Loading chapter…</p>}
+      {loading && (
+        <div className="skeleton" role="status" aria-label="Loading chapter">
+          <i />
+          <i />
+          <i />
+          <i />
+        </div>
+      )}
       {error && (
         <div className="status error">
           <p>{error}</p>
@@ -278,8 +295,12 @@ export function Reader() {
 
       {chapter && !loading && (
         <>
-          <h1>{chapter.title}</h1>
-          <article className="chapter-text">
+          <h1 className="rise" key={chapter.sourceUrl}>
+            {chapter.title}
+          </h1>
+          <article
+            className={playbackState === "playing" ? "chapter-text speaking" : "chapter-text"}
+          >
             {chapter.paragraphs.map((p, i) => (
               <p
                 key={i}
@@ -300,6 +321,7 @@ export function Reader() {
         <PlayerBar
           title={chapter.title}
           state={playbackState}
+          progress={(currentParagraph + 1) / Math.max(1, chapter.paragraphs.length)}
           settings={settings}
           voices={voices}
           hasNext={Boolean(chapter.nextUrl)}

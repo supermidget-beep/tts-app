@@ -54,9 +54,17 @@ class MainActivity : BridgeActivity() {
         handleIntent(intent, live = true)
     }
 
+    // Shares and wuxiareader:// links both reach JS as plain text over the
+    // same channel; JS tells them apart by the scheme (see deepLink.ts).
     private fun handleIntent(intent: Intent?, live: Boolean) {
-        if (intent == null || intent.action != Intent.ACTION_SEND) return
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
+        if (intent == null) return
+        val text = when (intent.action) {
+            Intent.ACTION_SEND ->
+                intent.getStringExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            Intent.ACTION_VIEW ->
+                intent.data?.takeIf { it.scheme == "wuxiareader" }?.toString()
+            else -> null
+        }
         if (text.isNullOrBlank()) return
         if (live) {
             ShareReceiverPlugin.dispatchLive(bridge, text)

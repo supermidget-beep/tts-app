@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
 import type { PlaybackState } from "../lib/tts";
-import type { TtsSettings } from "../lib/storage";
+import type { NightLightMode, TtsSettings } from "../lib/storage";
+import { useTtsSettings } from "../lib/useTtsSettings";
+import { Stepper } from "./Stepper";
+import {
+  ChevronUpIcon,
+  ForwardIcon,
+  NextChapterIcon,
+  PauseIcon,
+  PlayIcon,
+  PrevChapterIcon,
+  RewindIcon,
+} from "./Icons";
 
 const SLEEP_TIMER_OPTIONS = [
   { label: "Off", minutes: null },
@@ -12,6 +23,8 @@ const SLEEP_TIMER_OPTIONS = [
 interface Props {
   title: string;
   state: PlaybackState;
+  // How far through the chapter the highlight is, 0 to 1.
+  progress: number;
   settings: TtsSettings;
   voices: SpeechSynthesisVoice[];
   hasNext: boolean;
@@ -41,6 +54,7 @@ function formatRemaining(ms: number): string {
 export function PlayerBar({
   title,
   state,
+  progress,
   settings,
   voices,
   hasNext,
@@ -58,6 +72,7 @@ export function PlayerBar({
   onSleepTimerChange,
   onKeepScreenOnChange,
 }: Props) {
+  const { update } = useTtsSettings();
   // Re-renders periodically just so the "Xm left" label stays roughly
   // accurate -- the actual stop is driven by Reader's own setTimeout,
   // this is display-only.
@@ -68,146 +83,169 @@ export function PlayerBar({
     return () => clearInterval(id);
   }, [sleepTimerEndsAt]);
 
-  // Collapsed by default: just the title and transport controls, so the
-  // bar stays short and doesn't sit over the chapter text. The sliders
-  // (speed/pitch/voice/chunk size/sleep timer/keep-screen-on) are what
-  // "settings" means here -- tucked behind the chevron since they're
-  // adjusted far less often than play/pause/skip.
+  // Collapsed by default so the bar stays short and doesn't sit over the
+  // chapter text; the settings below are adjusted far less often than
+  // play/pause/skip.
   const [expanded, setExpanded] = useState(false);
+  const playing = state === "playing";
 
   return (
-    <div className="player-bar">
+    <div className={playing ? "player-bar playing" : "player-bar"}>
+      <div className="player-progress" aria-hidden="true">
+        <i style={{ transform: `scaleX(${Math.min(1, Math.max(0, progress))})` }} />
+      </div>
       <div className="player-top-row">
+        <span className="eq" aria-hidden="true">
+          <i />
+          <i />
+          <i />
+        </span>
         <span className="player-title">{title}</span>
         <button
           type="button"
-          className="player-expand-toggle"
+          className={expanded ? "player-expand-toggle open" : "player-expand-toggle"}
           onClick={() => setExpanded((e) => !e)}
           aria-label={expanded ? "Hide player settings" : "Show player settings"}
           aria-expanded={expanded}
         >
-          {expanded ? "⌄" : "⌃"}
+          <ChevronUpIcon />
         </button>
       </div>
       <div className="player-transport">
         <button
           type="button"
+          className="t-btn"
           onClick={onPrevChapter}
           disabled={!hasPrev}
           aria-label="Previous chapter"
-          title="Previous chapter"
         >
-          ⏮
+          <PrevChapterIcon />
         </button>
-        <button type="button" onClick={onSkipBackward} aria-label="Back one paragraph" title="Back">
-          ◀
+        <button
+          type="button"
+          className="t-btn"
+          onClick={onSkipBackward}
+          aria-label="Back one paragraph"
+        >
+          <RewindIcon />
         </button>
         <button
           type="button"
           className="play-pause"
           onClick={onPlayPause}
-          aria-label={state === "playing" ? "Pause" : "Play"}
+          aria-label={playing ? "Pause" : "Play"}
         >
-          {state === "playing" ? "⏸" : "▶"}
+          {playing ? <PauseIcon /> : <PlayIcon />}
         </button>
         <button
           type="button"
+          className="t-btn"
           onClick={onSkipForward}
           aria-label="Forward one paragraph"
-          title="Forward"
         >
-          ▶▶
+          <ForwardIcon />
         </button>
         <button
           type="button"
+          className="t-btn"
           onClick={onNextChapter}
           disabled={!hasNext}
           aria-label="Next chapter"
-          title="Next chapter"
         >
-          ⏭
+          <NextChapterIcon />
         </button>
       </div>
 
-      {expanded && (
-      <div className="player-sliders">
-        <label>
-          Speed <span>{settings.rate.toFixed(2)}x</span>
-          <input
-            type="range"
-            min={0.5}
-            max={10}
-            step={0.05}
-            value={settings.rate}
-            onChange={(e) => onRateChange(Number(e.target.value))}
-          />
-        </label>
-        <label>
-          Pitch <span>{settings.pitch.toFixed(2)}</span>
-          <input
-            type="range"
-            min={0}
-            max={2}
-            step={0.05}
-            value={settings.pitch}
-            onChange={(e) => onPitchChange(Number(e.target.value))}
-          />
-        </label>
-        <label>
-          Voice
-          <select
-            value={settings.voiceURI ?? ""}
-            onChange={(e) => onVoiceChange(e.target.value)}
-          >
-            <option value="">Default</option>
-            {voices.map((v) => (
-              <option key={v.voiceURI} value={v.voiceURI}>
-                {v.name} ({v.lang})
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Words/chunk <span>{settings.wordsPerChunk}</span>
-          <input
-            type="range"
-            min={1}
-            max={150}
-            step={1}
-            value={settings.wordsPerChunk}
-            onChange={(e) => onWordsPerChunkChange(Number(e.target.value))}
-          />
-        </label>
-        <label>
-          Sleep timer{" "}
-          <span>{sleepTimerEndsAt ? formatRemaining(sleepTimerEndsAt - now) : "Off"}</span>
-          <select
-            value=""
-            onChange={(e) => {
-              if (!e.target.value) return;
-              onSleepTimerChange(e.target.value === "off" ? null : Number(e.target.value));
-            }}
-          >
-            <option value="" disabled>
-              Set…
-            </option>
-            {SLEEP_TIMER_OPTIONS.map((opt) => (
-              <option key={opt.label} value={opt.minutes === null ? "off" : opt.minutes}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="keep-screen-on">
-          <input
-            type="checkbox"
-            checked={settings.keepScreenOn}
-            onChange={(e) => onKeepScreenOnChange(e.target.checked)}
-          />
-          Keep screen on while playing
-        </label>
+      <div className={expanded ? "collapse open" : "collapse"} inert={!expanded}>
+        <div className="collapse-inner">
+          <div className="player-sliders">
+            <Stepper
+              id="player-speed"
+              label="Speed"
+              value={settings.rate}
+              min={0.5}
+              max={10}
+              onChange={onRateChange}
+            />
+            <Stepper
+              id="player-pitch"
+              label="Pitch"
+              value={settings.pitch}
+              min={0.1}
+              max={2}
+              onChange={onPitchChange}
+            />
+            <label>
+              Voice
+              <select
+                value={settings.voiceURI ?? ""}
+                onChange={(e) => onVoiceChange(e.target.value)}
+              >
+                <option value="">Default</option>
+                {voices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span className="row-label">
+                Words per chunk <span>{settings.wordsPerChunk}</span>
+              </span>
+              <input
+                type="range"
+                min={1}
+                max={150}
+                step={1}
+                value={settings.wordsPerChunk}
+                onChange={(e) => onWordsPerChunkChange(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              <span className="row-label">
+                Sleep timer{" "}
+                <span>{sleepTimerEndsAt ? formatRemaining(sleepTimerEndsAt - now) : "Off"}</span>
+              </span>
+              <select
+                value=""
+                onChange={(e) => {
+                  if (!e.target.value) return;
+                  onSleepTimerChange(e.target.value === "off" ? null : Number(e.target.value));
+                }}
+              >
+                <option value="" disabled>
+                  Set…
+                </option>
+                {SLEEP_TIMER_OPTIONS.map((opt) => (
+                  <option key={opt.label} value={opt.minutes === null ? "off" : opt.minutes}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Night light
+              <select
+                value={settings.nightLight}
+                onChange={(e) => update({ nightLight: e.target.value as NightLightMode })}
+              >
+                <option value="off">Off</option>
+                <option value="on">On</option>
+                <option value="auto">Auto, 8pm to 7am</option>
+              </select>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={settings.keepScreenOn}
+                onChange={(e) => onKeepScreenOnChange(e.target.checked)}
+              />
+              Keep screen on while playing
+            </label>
+          </div>
+        </div>
       </div>
-      )}
     </div>
   );
 }

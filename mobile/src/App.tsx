@@ -3,22 +3,44 @@ import { HashRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { Library } from "./pages/Library";
 import { Reader } from "./pages/Reader";
 import { Settings } from "./pages/Settings";
-import { consumePendingShare, onLiveShare } from "./lib/shareListener";
+import { NightLight } from "./components/NightLight";
+import { consumePendingShare, onLiveShare, type IncomingLink } from "./lib/shareListener";
+import { resolveDeepLink } from "./lib/deepLink";
 import { getMostRecentlyReadBook } from "./lib/storage";
 
-// Bridges native Android share intents into in-app navigation, and
-// resumes the last book being read when there's no share to handle.
-// Rendered inside the router (needs useNavigate) but renders nothing
-// itself.
+// Bridges native Android share intents and wuxiareader:// links into
+// in-app navigation, and resumes the last book being read when there's
+// neither to handle. Rendered inside the router (needs useNavigate) but
+// renders nothing itself.
 function ShareBridge() {
   const navigate = useNavigate();
 
   useEffect(() => {
     let cancelled = false;
-    consumePendingShare().then(async (url) => {
+
+    // `t` makes each link a fresh request, so tapping a link for the
+    // chapter that's already open still reloads it (and starts playing,
+    // if asked) instead of being ignored as "same URL".
+    const openReader = (url: string, autoplay: boolean) =>
+      navigate(
+        `/reader?url=${encodeURIComponent(url)}${autoplay ? "&autoplay=1" : ""}&t=${Date.now()}`,
+      );
+
+    const handle = async (incoming: IncomingLink) => {
+      if (incoming.type === "share") {
+        openReader(incoming.url, true);
+        return;
+      }
+      const result = await resolveDeepLink(incoming.link);
       if (cancelled) return;
-      if (url) {
-        navigate(`/reader?url=${encodeURIComponent(url)}&autoplay=1`);
+      if (result.kind === "reader") openReader(result.url, result.autoplay);
+      else navigate(result.notice ? `/?notice=${encodeURIComponent(result.notice)}` : "/");
+    };
+
+    consumePendingShare().then(async (incoming) => {
+      if (cancelled) return;
+      if (incoming) {
+        await handle(incoming);
         return;
       }
       // No fresh share to open -- this runs once per app boot (same as
@@ -33,9 +55,7 @@ function ShareBridge() {
         navigate(`/reader?url=${encodeURIComponent(book.currentUrl)}`);
       }
     });
-    const unsubscribe = onLiveShare((url) => {
-      navigate(`/reader?url=${encodeURIComponent(url)}&autoplay=1`);
-    });
+    const unsubscribe = onLiveShare((incoming) => void handle(incoming));
     return () => {
       cancelled = true;
       unsubscribe();
@@ -49,6 +69,7 @@ export default function App() {
   return (
     <HashRouter>
       <ShareBridge />
+      <NightLight />
       <Routes>
         <Route path="/" element={<Library />} />
         <Route path="/reader" element={<Reader />} />

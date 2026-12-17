@@ -1,36 +1,49 @@
 import { useCallback, useEffect, useState } from "react";
-import { loadTtsSettings, saveTtsSettings, type TtsSettings } from "./storage";
+import { defaultTtsSettings, loadTtsSettings, saveTtsSettings, type TtsSettings } from "./storage";
+
+// One copy of the settings shared by every component using this hook, so
+// a change made in one place (say, the night light toggle in the player)
+// shows up immediately everywhere else (the tint itself, in App.tsx)
+// instead of only after each component reloads from storage.
+let shared: TtsSettings = defaultTtsSettings();
+let loaded = false;
+let loading: Promise<void> | null = null;
+const subscribers = new Set<(s: TtsSettings) => void>();
+
+function publish(next: TtsSettings) {
+  shared = next;
+  subscribers.forEach((fn) => fn(next));
+}
+
+function ensureLoaded(): Promise<void> {
+  loading ??= loadTtsSettings().then((s) => {
+    loaded = true;
+    publish(s);
+  });
+  return loading;
+}
 
 export function useTtsSettings() {
-  const [settings, setSettings] = useState<TtsSettings>({
-    rate: 1,
-    pitch: 1,
-    voiceURI: null,
-    wordsPerChunk: 5,
-    keepScreenOn: true,
-  });
-  const [loaded, setLoaded] = useState(false);
+  const [settings, setSettings] = useState<TtsSettings>(shared);
+  const [isLoaded, setLoaded] = useState(loaded);
 
   useEffect(() => {
-    let cancelled = false;
-    loadTtsSettings().then((s) => {
-      if (!cancelled) {
-        setSettings(s);
-        setLoaded(true);
-      }
-    });
+    const onChange = (s: TtsSettings) => {
+      setSettings(s);
+      setLoaded(loaded);
+    };
+    subscribers.add(onChange);
+    void ensureLoaded().then(() => onChange(shared));
     return () => {
-      cancelled = true;
+      subscribers.delete(onChange);
     };
   }, []);
 
   const update = useCallback((patch: Partial<TtsSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      void saveTtsSettings(next);
-      return next;
-    });
+    const next = { ...shared, ...patch };
+    void saveTtsSettings(next);
+    publish(next);
   }, []);
 
-  return { settings, update, loaded };
+  return { settings, update, loaded: isLoaded };
 }

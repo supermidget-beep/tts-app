@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   clearCachedChapters,
   countCachedChapters,
@@ -13,16 +13,40 @@ import {
 import { downloadBook, type DownloadProgress } from "../lib/offline";
 import { setKeepScreenOn } from "../lib/playbackService";
 import { relativeTime } from "../lib/relativeTime";
+import {
+  ChevronDownIcon,
+  CloseIcon,
+  DownloadIcon,
+  SettingsIcon,
+  PlayIcon,
+  StarIcon,
+} from "../components/Icons";
 
 // A stand-in for cover art (there isn't any -- these are scraped chapter
-// pages, not a catalog with real artwork): a flat-colored tile with the
+// pages, not a catalog with real artwork): a gradient tile with the
 // book's first letter, colored consistently per book so the library
 // still reads as a shelf of distinct titles at a glance.
-const TILE_COLORS = ["#7a5fd8", "#c2574f", "#3d8f7c", "#b4862f", "#4f7fc2", "#9a4f9e"];
-function tileColor(id: string): string {
+const COVER_GRADIENTS = [
+  ["#ff7a45", "#a83a12"],
+  ["#f2b84b", "#9a6510"],
+  ["#e0457b", "#86163f"],
+  ["#4e9bd1", "#1f4f75"],
+  ["#3fbf9a", "#17644f"],
+  ["#9b7bea", "#4b2f9e"],
+];
+function coverStyle(id: string): CSSProperties {
   let hash = 0;
   for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
-  return TILE_COLORS[hash % TILE_COLORS.length];
+  const [from, to] = COVER_GRADIENTS[hash % COVER_GRADIENTS.length];
+  return { background: `linear-gradient(150deg, ${from}, ${to})` };
+}
+
+function Cover({ book, large }: { book: BookRecord; large?: boolean }) {
+  return (
+    <span className={large ? "book-tile large" : "book-tile"} style={coverStyle(book.id)}>
+      {book.title.charAt(0).toUpperCase() || "?"}
+    </span>
+  );
 }
 
 function chapterCountLabel(book: BookRecord): string | null {
@@ -36,6 +60,9 @@ export function Library() {
   const [manualUrl, setManualUrl] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const navigate = useNavigate();
+  // Set when a wuxiareader:// link couldn't be resolved (see
+  // lib/deepLink.ts), e.g. no book matched the name it asked for.
+  const notice = useSearchParams()[0].get("notice");
 
   // One stop-flag per book currently downloading, so a pause (tapped by
   // the user, or the app going to the background) can tell an
@@ -147,14 +174,53 @@ export function Library() {
     setOfflineCounts((prev) => ({ ...prev, [book.id]: 0 }));
   };
 
+  const lastRead = books.reduce<BookRecord | null>(
+    (latest, b) => (!latest || b.updatedAt > latest.updatedAt ? b : latest),
+    null,
+  );
+
   return (
     <div className="page">
       <header className="library-header">
-        <h1>Wuxia Reader</h1>
-        <button type="button" onClick={() => navigate("/settings")} aria-label="Settings">
-          ⚙
+        <h1>Library</h1>
+        <button
+          type="button"
+          className="circle-btn"
+          onClick={() => navigate("/settings")}
+          aria-label="Settings"
+        >
+          <SettingsIcon />
         </button>
       </header>
+
+      {notice && (
+        <p className="notice rise" role="status">
+          {notice}
+        </p>
+      )}
+
+      {lastRead && (
+        <section className="hero rise" aria-label="Continue listening">
+          <button type="button" className="hero-main" onClick={() => openUrl(lastRead.currentUrl)}>
+            <Cover book={lastRead} large />
+            <span className="book-info">
+              <span className="eyebrow">Continue listening</span>
+              <span className="hero-title">{lastRead.title}</span>
+              <span className="book-sub">{lastRead.currentTitle}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="play-fab"
+            onClick={() =>
+              navigate(`/reader?url=${encodeURIComponent(lastRead.currentUrl)}&autoplay=1`)
+            }
+            aria-label={`Play ${lastRead.title}`}
+          >
+            <PlayIcon />
+          </button>
+        </section>
+      )}
 
       <form
         className="manual-add"
@@ -164,159 +230,188 @@ export function Library() {
         }}
       >
         <input
+          id="manual-url"
           type="url"
           placeholder="Paste a chapter link…"
           value={manualUrl}
           onChange={(e) => setManualUrl(e.target.value)}
         />
-        <button type="submit">Open</button>
+        <button type="submit" className="primary">
+          Open
+        </button>
       </form>
 
       {books.length === 0 ? (
         <p className="status">
-          Nothing here yet. Share a chapter link from Chrome using "Wuxia Reader" in the
-          share sheet, or paste a link above.
+          Nothing here yet. Share a chapter link from Chrome using "Wuxia Reader" in the share
+          sheet, or paste a link above.
         </p>
       ) : (
-        <ul className="book-list">
-          {books.map((book) => {
-            const offline = book.offline;
-            const downloadedCount = offlineCounts[book.id] ?? 0;
-            const isExpanded = expandedId === book.id;
-            const history = book.history ?? [];
-            const recent = [{ url: book.currentUrl, title: book.currentTitle, isCurrent: true }, ...[...history].reverse().map((h) => ({ ...h, isCurrent: false }))].slice(0, 5);
+        <>
+          <h2 className="section-label">Your books</h2>
+          <ul className="book-list">
+            {books.map((book, index) => {
+              const offline = book.offline;
+              const downloadedCount = offlineCounts[book.id] ?? 0;
+              const isExpanded = expandedId === book.id;
+              const history = book.history ?? [];
+              const recent = [
+                { url: book.currentUrl, title: book.currentTitle, isCurrent: true },
+                ...[...history].reverse().map((h) => ({ ...h, isCurrent: false })),
+              ].slice(0, 5);
 
-            return (
-              <li key={book.id} className="book-card">
-                <button type="button" className="book-main" onClick={() => openUrl(book.currentUrl)}>
-                  <span className="book-tile" style={{ background: tileColor(book.id) }}>
-                    {book.title.charAt(0).toUpperCase() || "?"}
-                  </span>
-                  <span className="book-info">
-                    <span className="book-title">{book.title}</span>
-                    <span className="book-sub">Continue: {book.currentTitle}</span>
-                    <span className="book-meta">
-                      Last read {relativeTime(book.updatedAt)}
-                      {chapterCountLabel(book) ? ` · ${chapterCountLabel(book)}` : ""}
-                      {downloadedCount > 0 ? ` · ${downloadedCount} saved offline` : ""}
+              return (
+                <li
+                  key={book.id}
+                  className="book-card rise"
+                  style={{ "--i": Math.min(index + 1, 8) } as CSSProperties}
+                >
+                  <button
+                    type="button"
+                    className="book-main"
+                    onClick={() => openUrl(book.currentUrl)}
+                  >
+                    <Cover book={book} />
+                    <span className="book-info">
+                      <span className="book-title">{book.title}</span>
+                      <span className="book-sub">{book.currentTitle}</span>
+                      <span className="book-meta">
+                        {relativeTime(book.updatedAt)}
+                        {chapterCountLabel(book) ? ` · ${chapterCountLabel(book)}` : ""}
+                      </span>
+                      {downloadedCount > 0 && (
+                        <span className="badge">
+                          <DownloadIcon /> {downloadedCount} offline
+                        </span>
+                      )}
                     </span>
-                  </span>
-                </button>
+                  </button>
 
-                <div className="book-actions">
-                  <button
-                    type="button"
-                    className="icon-btn book-favorite"
-                    onClick={() => handleToggleFavorite(book)}
-                    aria-label={book.favorite ? `Unfavorite ${book.title}` : `Favorite ${book.title}`}
-                    aria-pressed={book.favorite ?? false}
-                  >
-                    {book.favorite ? "★" : "☆"}
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => setExpandedId(isExpanded ? null : book.id)}
-                    aria-label={isExpanded ? "Hide recent chapters" : "Show recent chapters"}
-                    aria-expanded={isExpanded}
-                  >
-                    {isExpanded ? "⌃" : "⌄"}
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn book-remove"
-                    onClick={() => handleRemove(book.id)}
-                    aria-label={`Remove ${book.title}`}
-                  >
-                    ✕
-                  </button>
-                </div>
+                  <div className="book-actions">
+                    <button
+                      type="button"
+                      className={
+                        book.favorite ? "icon-btn book-favorite on" : "icon-btn book-favorite"
+                      }
+                      onClick={() => handleToggleFavorite(book)}
+                      aria-label={
+                        book.favorite ? `Unfavorite ${book.title}` : `Favorite ${book.title}`
+                      }
+                      aria-pressed={book.favorite ?? false}
+                    >
+                      <StarIcon filled={book.favorite ?? false} />
+                    </button>
+                    <button
+                      type="button"
+                      className={isExpanded ? "icon-btn chevron open" : "icon-btn chevron"}
+                      onClick={() => setExpandedId(isExpanded ? null : book.id)}
+                      aria-label={isExpanded ? "Hide recent chapters" : "Show recent chapters"}
+                      aria-expanded={isExpanded}
+                    >
+                      <ChevronDownIcon />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn book-remove"
+                      onClick={() => handleRemove(book.id)}
+                      aria-label={`Remove ${book.title}`}
+                    >
+                      <CloseIcon />
+                    </button>
+                  </div>
 
-                {isExpanded && (
-                  <div className="book-expanded">
-                    <div className="recent-chapters">
-                      <span className="recent-chapters-label">Recent chapters</span>
-                      <ul>
-                        {recent.map((entry) => (
-                          <li key={entry.url}>
+                  <div className={isExpanded ? "collapse open" : "collapse"} inert={!isExpanded}>
+                    <div className="collapse-inner">
+                      <div className="book-expanded">
+                        <div className="recent-chapters">
+                          <span className="recent-chapters-label">Recent chapters</span>
+                          <ul>
+                            {recent.map((entry) => (
+                              <li key={entry.url}>
+                                <button
+                                  type="button"
+                                  className={entry.isCurrent ? "current" : undefined}
+                                  onClick={() => openUrl(entry.url)}
+                                >
+                                  {entry.title}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        <div className="offline-controls">
+                          {offline?.status === "downloading" ? (
+                            <>
+                              <div className="offline-progress-bar">
+                                <div
+                                  className="offline-progress-fill"
+                                  style={{
+                                    width: offline.total
+                                      ? `${Math.min(100, (offline.done / offline.total) * 100)}%`
+                                      : "100%",
+                                  }}
+                                />
+                              </div>
+                              <span className="offline-status">
+                                Downloading… {offline.done}
+                                {offline.total ? ` / ${offline.total}` : ""} chapters
+                              </span>
+                              <button type="button" onClick={() => handleDownloadClick(book)}>
+                                Pause
+                              </button>
+                            </>
+                          ) : offline?.status === "paused" ? (
+                            <>
+                              <span className="offline-status">
+                                Paused — {offline.done}
+                                {offline.total ? ` / ${offline.total}` : ""} downloaded
+                              </span>
+                              <button type="button" onClick={() => handleDownloadClick(book)}>
+                                Resume download
+                              </button>
+                            </>
+                          ) : offline?.status === "error" ? (
+                            <>
+                              <span className="offline-status error">
+                                Download stopped — {offline.done} saved so far
+                              </span>
+                              <button type="button" onClick={() => handleDownloadClick(book)}>
+                                Retry
+                              </button>
+                            </>
+                          ) : downloadedCount > 0 ? (
+                            <>
+                              <span className="offline-status">
+                                Available offline ({downloadedCount} chapters)
+                              </span>
+                              <div className="settings-actions">
+                                <button type="button" onClick={() => handleDownloadClick(book)}>
+                                  Download more
+                                </button>
+                                <button type="button" onClick={() => handleRemoveDownload(book)}>
+                                  Remove download
+                                </button>
+                              </div>
+                            </>
+                          ) : (
                             <button
                               type="button"
-                              className={entry.isCurrent ? "current" : undefined}
-                              onClick={() => openUrl(entry.url)}
+                              className="with-icon"
+                              onClick={() => handleDownloadClick(book)}
                             >
-                              {entry.title}
+                              <DownloadIcon /> Download for offline
                             </button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-
-                    <div className="offline-controls">
-                      {offline?.status === "downloading" ? (
-                        <>
-                          <div className="offline-progress-bar">
-                            <div
-                              className="offline-progress-fill"
-                              style={{
-                                width: offline.total
-                                  ? `${Math.min(100, (offline.done / offline.total) * 100)}%`
-                                  : "100%",
-                              }}
-                            />
-                          </div>
-                          <span className="offline-status">
-                            Downloading… {offline.done}
-                            {offline.total ? ` / ${offline.total}` : ""} chapters
-                          </span>
-                          <button type="button" onClick={() => handleDownloadClick(book)}>
-                            Pause
-                          </button>
-                        </>
-                      ) : offline?.status === "paused" ? (
-                        <>
-                          <span className="offline-status">
-                            Paused — {offline.done}
-                            {offline.total ? ` / ${offline.total}` : ""} downloaded
-                          </span>
-                          <button type="button" onClick={() => handleDownloadClick(book)}>
-                            Resume download
-                          </button>
-                        </>
-                      ) : offline?.status === "error" ? (
-                        <>
-                          <span className="offline-status error">
-                            Download stopped — {offline.done} saved so far
-                          </span>
-                          <button type="button" onClick={() => handleDownloadClick(book)}>
-                            Retry
-                          </button>
-                        </>
-                      ) : downloadedCount > 0 ? (
-                        <>
-                          <span className="offline-status">
-                            Available offline ({downloadedCount} chapters)
-                          </span>
-                          <div className="settings-actions">
-                            <button type="button" onClick={() => handleDownloadClick(book)}>
-                              Download more
-                            </button>
-                            <button type="button" onClick={() => handleRemoveDownload(book)}>
-                              Remove download
-                            </button>
-                          </div>
-                        </>
-                      ) : (
-                        <button type="button" onClick={() => handleDownloadClick(book)}>
-                          ⬇ Download for offline
-                        </button>
-                      )}
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
     </div>
   );

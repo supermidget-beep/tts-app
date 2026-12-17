@@ -61,7 +61,14 @@ export interface TtsSettings {
   // since that's the behavior this app shipped with before it became a
   // user-facing toggle.
   keepScreenOn: boolean;
+  // Warm tint over the whole app to cut blue light at night. "auto" is
+  // on from 8pm to 7am local time.
+  nightLight: NightLightMode;
+  // Tint opacity, 0.1 (subtle) to 0.6 (very warm).
+  nightLightStrength: number;
 }
+
+export type NightLightMode = "off" | "on" | "auto";
 
 // A chapter fetched either by explicitly preloading a book (lib/offline.ts)
 // or just by reading it normally -- either way it's cached here, keyed by
@@ -115,7 +122,7 @@ function getDb(): Promise<IDBPDatabase<ReaderDB>> {
   return dbPromise;
 }
 
-function normalizeKey(url: string): string {
+export function normalizeKey(url: string): string {
   try {
     const u = new URL(url);
     return `${u.origin}${u.pathname.replace(/\/$/, "")}`.toLowerCase();
@@ -305,6 +312,57 @@ export async function clearCachedChapters(bookId: string): Promise<void> {
   await tx.done;
 }
 
+// How many already-read chapters to keep cached behind the current one;
+// anything further back is deleted as reading moves forward, so a long
+// novel doesn't keep piling up storage. Chapters ahead are never touched.
+export const CHAPTERS_KEPT_BEHIND = 10;
+
+// Deletes this one book's cached chapters that sit more than
+// CHAPTERS_KEPT_BEHIND chapters before `currentUrl`. Other books are
+// untouched. Chapter order comes from the book's table of contents when
+// it has one; otherwise from walking each cached chapter's own "previous
+// chapter" link back from the current one, which only ever reaches
+// chapters that really come before it.
+export async function pruneCachedChaptersBehind(book: BookRecord, currentUrl: string): Promise<number> {
+  const db = await getDb();
+  const currentKey = normalizeKey(currentUrl);
+  const toc = book.chapters?.map((c) => normalizeKey(c.url)) ?? [];
+  const tocIndex = toc.indexOf(currentKey);
+  let removed = 0;
+
+  if (tocIndex >= 0) {
+    const stale = new Set(toc.slice(0, Math.max(0, tocIndex - CHAPTERS_KEPT_BEHIND)));
+    if (stale.size === 0) return 0;
+    const tx = db.transaction("chapterCache", "readwrite");
+    let cursor = await tx.store.index("bookId").openCursor(book.id);
+    while (cursor) {
+      if (stale.has(cursor.value.url)) {
+        await cursor.delete();
+        removed += 1;
+      }
+      cursor = await cursor.continue();
+    }
+    await tx.done;
+    return removed;
+  }
+
+  const seen = new Set([currentKey]);
+  let prev = (await db.get("chapterCache", currentKey))?.data.prevUrl ?? null;
+  for (let steps = 1; prev; steps++) {
+    const key = normalizeKey(prev);
+    if (seen.has(key)) break;
+    seen.add(key);
+    const entry = await db.get("chapterCache", key);
+    if (!entry || entry.bookId !== book.id) break;
+    if (steps > CHAPTERS_KEPT_BEHIND) {
+      await db.delete("chapterCache", key);
+      removed += 1;
+    }
+    prev = entry.data.prevUrl;
+  }
+  return removed;
+}
+
 export async function setBookOfflineState(
   bookId: string,
   offline: OfflineState | undefined,
@@ -323,7 +381,13 @@ const DEFAULT_TTS_SETTINGS: TtsSettings = {
   voiceURI: null,
   wordsPerChunk: 5,
   keepScreenOn: true,
+  nightLight: "auto",
+  nightLightStrength: 0.3,
 };
+
+export function defaultTtsSettings(): TtsSettings {
+  return { ...DEFAULT_TTS_SETTINGS };
+}
 
 export async function loadTtsSettings(): Promise<TtsSettings> {
   const db = await getDb();

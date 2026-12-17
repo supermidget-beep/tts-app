@@ -2,6 +2,7 @@ import { fetchChapter, fetchToc, type TocChapter } from "./api";
 import {
   cacheChapter,
   getCachedChapter,
+  normalizeKey,
   saveBookChapters,
   type BookRecord,
 } from "./storage";
@@ -43,7 +44,7 @@ async function resolveChapterList(book: BookRecord): Promise<TocChapter[] | null
 
 export type DownloadResult = "done" | "paused" | "error";
 
-// Downloads every chapter of `book` for offline reading, reporting
+// Downloads every chapter of `book` from the one being read onward, for offline reading, reporting
 // progress as it goes. `shouldStop` is polled between chapters (not
 // during one, since a single extraction can't be interrupted mid-flight
 // anyway) -- return true from it to pause after whichever chapter is
@@ -55,10 +56,17 @@ export async function downloadBook(
   const list = await resolveChapterList(book);
 
   if (list) {
-    const total = list.length;
+    // Start at the chapter being read, not chapter 1: chapters behind it
+    // are deliberately cleared as reading moves on (see
+    // pruneCachedChaptersBehind), so fetching them again would only undo
+    // that.
+    const current = normalizeKey(book.currentUrl);
+    const start = Math.max(0, list.findIndex((c) => normalizeKey(c.url) === current));
+    const remaining = list.slice(start);
+    const total = remaining.length;
     let done = 0;
     opts.onProgress({ done, total });
-    for (const { url } of list) {
+    for (const { url } of remaining) {
       if (opts.shouldStop()) return "paused";
       const cached = await getCachedChapter(url);
       if (!cached) {
