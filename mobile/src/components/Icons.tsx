@@ -61,6 +61,11 @@ export const BackIcon = () => (
     <path d="M15 5l-7 7 7 7" {...stroke} />
   </Svg>
 );
+export const LibraryIcon = () => (
+  <Svg>
+    <path d="M5 4v16M10 4v16M14.5 4.8l4.6 14.4" {...stroke} />
+  </Svg>
+);
 export const PlusIcon = () => (
   <Svg>
     <path d="M12 5v14M5 12h14" {...stroke} />

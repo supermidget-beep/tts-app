@@ -14,7 +14,7 @@ import {
 import { startPlaybackService, stopPlaybackService, setKeepScreenOn } from "../lib/playbackService";
 import { useTtsSettings } from "../lib/useTtsSettings";
 import { PlayerBar } from "../components/PlayerBar";
-import { BackIcon } from "../components/Icons";
+import { LibraryIcon } from "../components/Icons";
 
 export function Reader() {
   const [searchParams] = useSearchParams();
@@ -233,13 +233,9 @@ export function Reader() {
   return (
     <div className="page reader-page">
       <header className="reader-header">
-        <button
-          type="button"
-          className="circle-btn"
-          onClick={() => navigate("/")}
-          aria-label="Back to library"
-        >
-          <BackIcon />
+        <button type="button" className="library-btn" onClick={() => navigate("/")}>
+          <LibraryIcon />
+          Library
         </button>
         {history.length > 0 && (
           <button
