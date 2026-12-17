@@ -2,7 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fetchChapter, fetchToc, type ChapterData, type TocChapter } from "../lib/api";
 import { TtsController, getVoices, type PlaybackState, type SpeechSynthesisVoice } from "../lib/tts";
-import { saveBookChapters, updateBookPosition, upsertBookFromChapter } from "../lib/storage";
+import {
+  cacheChapter,
+  getCachedChapter,
+  saveBookChapters,
+  updateBookPosition,
+  upsertBookFromChapter,
+  type HistoryEntry,
+} from "../lib/storage";
 import { startPlaybackService, stopPlaybackService, setKeepScreenOn } from "../lib/playbackService";
 import { useTtsSettings } from "../lib/useTtsSettings";
 import { PlayerBar } from "../components/PlayerBar";
@@ -15,7 +22,7 @@ export function Reader() {
 
   const [chapter, setChapter] = useState<ChapterData | null>(null);
   const [chapters, setChapters] = useState<TocChapter[] | null>(null);
-  const [history, setHistory] = useState<string[]>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [playbackState, setPlaybackState] = useState<PlaybackState>("idle");
@@ -155,6 +162,12 @@ export function Reader() {
     bookIdRef.current = book.id;
     setChapters(book.chapters);
     setHistory(book.history);
+    // Opportunistically keeps every chapter actually read available
+    // offline too, on top of whatever an explicit preload (lib/offline.ts,
+    // Library.tsx) already cached -- covers both loadChapter()'s own
+    // fetch and a native auto-advance's chapterAdvanced event, since
+    // both funnel through here.
+    void cacheChapter(book.id, data);
 
     if (data.tocUrl && !book.chapters) {
       fetchToc(data.tocUrl)
@@ -174,7 +187,10 @@ export function Reader() {
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchChapter(url);
+      // A chapter preloaded for offline reading (or just previously
+      // visited -- applyChapterData caches every chapter it sees) opens
+      // straight from here with no network needed at all.
+      const data = (await getCachedChapter(url)) ?? (await fetchChapter(url));
       await applyChapterData(data, { isBack: opts.isBack });
       controllerRef.current?.loadParagraphs(data.paragraphs, data.nextUrl, 0);
       if (opts.autoplay) controllerRef.current?.play();
@@ -223,7 +239,7 @@ export function Reader() {
             onClick={() => {
               const target = history[history.length - 1];
               const wasPlaying = playbackState === "playing";
-              void loadChapter(target, { autoplay: wasPlaying, isBack: true });
+              void loadChapter(target.url, { autoplay: wasPlaying, isBack: true });
             }}
           >
             ↩ Back
@@ -282,6 +298,7 @@ export function Reader() {
 
       {chapter && (
         <PlayerBar
+          title={chapter.title}
           state={playbackState}
           settings={settings}
           voices={voices}

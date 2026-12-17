@@ -10,6 +10,7 @@ const SLEEP_TIMER_OPTIONS = [
 ] as const;
 
 interface Props {
+  title: string;
   state: PlaybackState;
   settings: TtsSettings;
   voices: SpeechSynthesisVoice[];
@@ -38,6 +39,7 @@ function formatRemaining(ms: number): string {
 }
 
 export function PlayerBar({
+  title,
   state,
   settings,
   voices,
@@ -66,8 +68,27 @@ export function PlayerBar({
     return () => clearInterval(id);
   }, [sleepTimerEndsAt]);
 
+  // Collapsed by default: just the title and transport controls, so the
+  // bar stays short and doesn't sit over the chapter text. The sliders
+  // (speed/pitch/voice/chunk size/sleep timer/keep-screen-on) are what
+  // "settings" means here -- tucked behind the chevron since they're
+  // adjusted far less often than play/pause/skip.
+  const [expanded, setExpanded] = useState(false);
+
   return (
     <div className="player-bar">
+      <div className="player-top-row">
+        <span className="player-title">{title}</span>
+        <button
+          type="button"
+          className="player-expand-toggle"
+          onClick={() => setExpanded((e) => !e)}
+          aria-label={expanded ? "Hide player settings" : "Show player settings"}
+          aria-expanded={expanded}
+        >
+          {expanded ? "⌄" : "⌃"}
+        </button>
+      </div>
       <div className="player-transport">
         <button
           type="button"
@@ -108,6 +129,7 @@ export function PlayerBar({
         </button>
       </div>
 
+      {expanded && (
       <div className="player-sliders">
         <label>
           Speed <span>{settings.rate.toFixed(2)}x</span>
@@ -185,6 +207,7 @@ export function PlayerBar({
           Keep screen on while playing
         </label>
       </div>
+      )}
     </div>
   );
 }

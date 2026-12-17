@@ -29,7 +29,22 @@ class MainActivity : BridgeActivity() {
         registerPlugin(NativeTtsPlugin::class.java)
         registerPlugin(PlaybackServicePlugin::class.java)
         super.onCreate(savedInstanceState)
-        handleIntent(intent, live = false)
+        // getIntent() is still whatever ACTION_SEND intent originally
+        // started this task, unchanged, until a *live* share replaces it
+        // via onNewIntent()/setIntent() below -- ordinary chapter
+        // navigation never does that. So once the OS kills this app's
+        // process in the background (common after sitting unused for a
+        // while) and later recreates this Activity because the user
+        // reopened the task, getIntent() here is STILL that first-ever
+        // share, and re-consuming it would silently reset reading back
+        // to the very first chapter ever shared. savedInstanceState is
+        // null only on a genuinely fresh start (no existing task to
+        // recreate); Android supplies a (possibly empty, but non-null)
+        // Bundle whenever it's recreating an Activity that was already
+        // running, which is exactly the case to skip here.
+        if (savedInstanceState == null) {
+            handleIntent(intent, live = false)
+        }
         requestNotificationPermissionIfNeeded()
     }
 

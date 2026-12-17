@@ -1,15 +1,73 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { deleteBook, listBooks, setFavorite, type BookRecord } from "../lib/storage";
+import {
+  clearCachedChapters,
+  countCachedChapters,
+  deleteBook,
+  listBooks,
+  setBookOfflineState,
+  setFavorite,
+  type BookRecord,
+  type OfflineState,
+} from "../lib/storage";
+import { downloadBook, type DownloadProgress } from "../lib/offline";
+import { setKeepScreenOn } from "../lib/playbackService";
 import { relativeTime } from "../lib/relativeTime";
+
+// A stand-in for cover art (there isn't any -- these are scraped chapter
+// pages, not a catalog with real artwork): a flat-colored tile with the
+// book's first letter, colored consistently per book so the library
+// still reads as a shelf of distinct titles at a glance.
+const TILE_COLORS = ["#7a5fd8", "#c2574f", "#3d8f7c", "#b4862f", "#4f7fc2", "#9a4f9e"];
+function tileColor(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  return TILE_COLORS[hash % TILE_COLORS.length];
+}
+
+function chapterCountLabel(book: BookRecord): string | null {
+  if (book.chapters) return `${book.chapters.length} chapters`;
+  return null;
+}
 
 export function Library() {
   const [books, setBooks] = useState<BookRecord[]>([]);
+  const [offlineCounts, setOfflineCounts] = useState<Record<string, number>>({});
   const [manualUrl, setManualUrl] = useState("");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const navigate = useNavigate();
 
+  // One stop-flag per book currently downloading, so a pause (tapped by
+  // the user, or the app going to the background) can tell an
+  // in-progress downloadBook() loop to stop after its current chapter
+  // instead of racing a second loop for the same book.
+  const stopFlags = useRef<Map<string, { stop: boolean }>>(new Map());
+  const activeDownloads = useRef(0);
+
+  const refresh = () => {
+    listBooks().then((all) => {
+      setBooks(all);
+      Promise.all(all.map((b) => countCachedChapters(b.id))).then((counts) => {
+        setOfflineCounts(Object.fromEntries(all.map((b, i) => [b.id, counts[i]])));
+      });
+    });
+  };
+
+  useEffect(refresh, []);
+
+  // Preloading has to run in the foreground (see lib/offline.ts) -- if
+  // the screen turns off or the app gets backgrounded mid-download,
+  // stop cleanly rather than leave a request hanging indefinitely. The
+  // user can just tap "Resume" next time they're back; already-cached
+  // chapters make that pick up right where it left off.
   useEffect(() => {
-    listBooks().then(setBooks);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        for (const flag of stopFlags.current.values()) flag.stop = true;
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, []);
 
   const openUrl = (url: string) => {
@@ -17,20 +75,76 @@ export function Library() {
   };
 
   const handleRemove = async (id: string) => {
+    const flag = stopFlags.current.get(id);
+    if (flag) flag.stop = true;
     await deleteBook(id);
     setBooks((prev) => prev.filter((b) => b.id !== id));
   };
 
   const handleToggleFavorite = async (book: BookRecord) => {
     const wasFavorite = book.favorite ?? false;
-    // Optimistic update, then re-sort the same way listBooks() does
-    // (favorites first, most-recently-read first within each group).
     setBooks((prev) =>
       prev
         .map((b) => (b.id === book.id ? { ...b, favorite: !wasFavorite } : b))
         .sort((a, b) => Number(b.favorite ?? false) - Number(a.favorite ?? false)),
     );
     await setFavorite(book.id, !wasFavorite);
+  };
+
+  const updateBookState = (id: string, patch: Partial<BookRecord>) => {
+    setBooks((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+  };
+
+  const startDownload = async (book: BookRecord) => {
+    const flag = { stop: false };
+    stopFlags.current.set(book.id, flag);
+    if (activeDownloads.current === 0) void setKeepScreenOn(true);
+    activeDownloads.current += 1;
+
+    // Tracked locally rather than read back out of React state, since
+    // setState is async and batched -- this is always the exact progress
+    // the last onProgress call reported, no matter how React's own
+    // update to `books` has or hasn't landed yet.
+    let last: DownloadProgress = { done: 0, total: book.chapters?.length ?? null };
+    const setOffline = (status: OfflineState["status"]) => {
+      const offline: OfflineState = { status, done: last.done, total: last.total, updatedAt: Date.now() };
+      updateBookState(book.id, { offline });
+      void setBookOfflineState(book.id, offline);
+    };
+    setOffline("downloading");
+
+    try {
+      const result = await downloadBook(book, {
+        shouldStop: () => flag.stop,
+        onProgress: (progress) => {
+          last = progress;
+          setOffline("downloading");
+        },
+      });
+      setOffline(result);
+      const n = await countCachedChapters(book.id);
+      setOfflineCounts((prev) => ({ ...prev, [book.id]: n }));
+    } finally {
+      stopFlags.current.delete(book.id);
+      activeDownloads.current -= 1;
+      if (activeDownloads.current === 0) void setKeepScreenOn(false);
+    }
+  };
+
+  const handleDownloadClick = (book: BookRecord) => {
+    if (book.offline?.status === "downloading") {
+      const flag = stopFlags.current.get(book.id);
+      if (flag) flag.stop = true;
+      return;
+    }
+    void startDownload(book);
+  };
+
+  const handleRemoveDownload = async (book: BookRecord) => {
+    await clearCachedChapters(book.id);
+    await setBookOfflineState(book.id, undefined);
+    updateBookState(book.id, { offline: undefined });
+    setOfflineCounts((prev) => ({ ...prev, [book.id]: 0 }));
   };
 
   return (
@@ -65,35 +179,143 @@ export function Library() {
         </p>
       ) : (
         <ul className="book-list">
-          {books.map((book) => (
-            <li key={book.id} className="book-item">
-              <button
-                type="button"
-                className="book-favorite"
-                onClick={() => handleToggleFavorite(book)}
-                aria-label={book.favorite ? `Unfavorite ${book.title}` : `Favorite ${book.title}`}
-                aria-pressed={book.favorite ?? false}
-              >
-                {book.favorite ? "★" : "☆"}
-              </button>
-              <button type="button" className="book-open" onClick={() => openUrl(book.currentUrl)}>
-                <span className="book-title">{book.title}</span>
-                <span className="book-sub">{book.currentTitle}</span>
-                <span className="book-meta">
-                  Last read {relativeTime(book.updatedAt)}
-                  {book.chapters ? ` · ${book.chapters.length} chapters found` : ""}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="book-remove"
-                onClick={() => handleRemove(book.id)}
-                aria-label={`Remove ${book.title}`}
-              >
-                ✕
-              </button>
-            </li>
-          ))}
+          {books.map((book) => {
+            const offline = book.offline;
+            const downloadedCount = offlineCounts[book.id] ?? 0;
+            const isExpanded = expandedId === book.id;
+            const history = book.history ?? [];
+            const recent = [{ url: book.currentUrl, title: book.currentTitle, isCurrent: true }, ...[...history].reverse().map((h) => ({ ...h, isCurrent: false }))].slice(0, 5);
+
+            return (
+              <li key={book.id} className="book-card">
+                <button type="button" className="book-main" onClick={() => openUrl(book.currentUrl)}>
+                  <span className="book-tile" style={{ background: tileColor(book.id) }}>
+                    {book.title.charAt(0).toUpperCase() || "?"}
+                  </span>
+                  <span className="book-info">
+                    <span className="book-title">{book.title}</span>
+                    <span className="book-sub">Continue: {book.currentTitle}</span>
+                    <span className="book-meta">
+                      Last read {relativeTime(book.updatedAt)}
+                      {chapterCountLabel(book) ? ` · ${chapterCountLabel(book)}` : ""}
+                      {downloadedCount > 0 ? ` · ${downloadedCount} saved offline` : ""}
+                    </span>
+                  </span>
+                </button>
+
+                <div className="book-actions">
+                  <button
+                    type="button"
+                    className="icon-btn book-favorite"
+                    onClick={() => handleToggleFavorite(book)}
+                    aria-label={book.favorite ? `Unfavorite ${book.title}` : `Favorite ${book.title}`}
+                    aria-pressed={book.favorite ?? false}
+                  >
+                    {book.favorite ? "★" : "☆"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => setExpandedId(isExpanded ? null : book.id)}
+                    aria-label={isExpanded ? "Hide recent chapters" : "Show recent chapters"}
+                    aria-expanded={isExpanded}
+                  >
+                    {isExpanded ? "⌃" : "⌄"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn book-remove"
+                    onClick={() => handleRemove(book.id)}
+                    aria-label={`Remove ${book.title}`}
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {isExpanded && (
+                  <div className="book-expanded">
+                    <div className="recent-chapters">
+                      <span className="recent-chapters-label">Recent chapters</span>
+                      <ul>
+                        {recent.map((entry) => (
+                          <li key={entry.url}>
+                            <button
+                              type="button"
+                              className={entry.isCurrent ? "current" : undefined}
+                              onClick={() => openUrl(entry.url)}
+                            >
+                              {entry.title}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="offline-controls">
+                      {offline?.status === "downloading" ? (
+                        <>
+                          <div className="offline-progress-bar">
+                            <div
+                              className="offline-progress-fill"
+                              style={{
+                                width: offline.total
+                                  ? `${Math.min(100, (offline.done / offline.total) * 100)}%`
+                                  : "100%",
+                              }}
+                            />
+                          </div>
+                          <span className="offline-status">
+                            Downloading… {offline.done}
+                            {offline.total ? ` / ${offline.total}` : ""} chapters
+                          </span>
+                          <button type="button" onClick={() => handleDownloadClick(book)}>
+                            Pause
+                          </button>
+                        </>
+                      ) : offline?.status === "paused" ? (
+                        <>
+                          <span className="offline-status">
+                            Paused — {offline.done}
+                            {offline.total ? ` / ${offline.total}` : ""} downloaded
+                          </span>
+                          <button type="button" onClick={() => handleDownloadClick(book)}>
+                            Resume download
+                          </button>
+                        </>
+                      ) : offline?.status === "error" ? (
+                        <>
+                          <span className="offline-status error">
+                            Download stopped — {offline.done} saved so far
+                          </span>
+                          <button type="button" onClick={() => handleDownloadClick(book)}>
+                            Retry
+                          </button>
+                        </>
+                      ) : downloadedCount > 0 ? (
+                        <>
+                          <span className="offline-status">
+                            Available offline ({downloadedCount} chapters)
+                          </span>
+                          <div className="settings-actions">
+                            <button type="button" onClick={() => handleDownloadClick(book)}>
+                              Download more
+                            </button>
+                            <button type="button" onClick={() => handleRemoveDownload(book)}>
+                              Remove download
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <button type="button" onClick={() => handleDownloadClick(book)}>
+                          ⬇ Download for offline
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

@@ -159,6 +159,7 @@ export class TtsController {
     this.wordsPerChunk = wordsPerChunk;
     this.callbacks = callbacks;
     void NativeTts.addListener("utteranceStart", ({ id }) => this.handleUtteranceStart(id));
+    void NativeTts.addListener("utteranceDone", ({ id }) => this.handleUtteranceDone(id));
     void NativeTts.addListener("utteranceError", ({ id, message }) => this.handleUtteranceError(id, message));
     void NativeTts.addListener("chapterAdvanced", (data: ChapterData) => this.handleChapterAdvanced(data));
     void NativeTts.addListener("autoAdvanceError", ({ message }: { message?: string }) =>
@@ -330,6 +331,19 @@ export class TtsController {
     });
   }
 
+  // Moves the highlight to `idx` as long as that's actually further
+  // along than where it already is. Never rewinds: utteranceStart and
+  // utteranceDone both call this for the same chunks from two different
+  // (and not perfectly ordered) native events, and either one going
+  // backwards would show the highlight jumping back a line it had
+  // already moved past.
+  private advanceToChunk(idx: number) {
+    if (idx > this.chunkIndex) {
+      this.chunkIndex = idx;
+      this.reportParagraph();
+    }
+  }
+
   private handleUtteranceStart(id: string) {
     const idx = this.idToChunkIndex.get(id);
     // Not found either because it's from a batch this controller has
@@ -337,8 +351,22 @@ export class TtsController {
     // advance queued on its own (see the class comment on
     // idToChunkIndex) -- either way, nothing to highlight.
     if (idx === undefined) return;
-    this.chunkIndex = idx;
-    this.reportParagraph();
+    this.advanceToChunk(idx);
+  }
+
+  // Some TTS engines don't reliably call onStart for every queued
+  // utterance (the same kind of per-device/per-engine flakiness that
+  // took nine fixes to get word-dropping sorted out, see the comment
+  // above splitIntoChunks) -- utteranceStart alone can silently stop
+  // firing partway through a chapter, which is what "highlighting
+  // freezes on the first line" actually was. onDone has always been
+  // reliable (auto-advance itself depends on it), so advancing the
+  // highlight to the *next* chunk here too, whenever this one's id is
+  // recognized, keeps it moving even if utteranceStart drops out.
+  private handleUtteranceDone(id: string) {
+    const idx = this.idToChunkIndex.get(id);
+    if (idx === undefined) return;
+    this.advanceToChunk(Math.min(idx + 1, this.chunks.length - 1));
   }
 
   private handleUtteranceError(id: string, message: string | undefined) {

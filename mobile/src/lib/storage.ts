@@ -1,6 +1,24 @@
 import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import type { ChapterData, TocChapter } from "./api";
 
+export interface HistoryEntry {
+  url: string;
+  title: string;
+}
+
+// How a book's offline download (see lib/offline.ts) is currently
+// doing. "total" is null when no table-of-contents could be found, so
+// the downloader is just walking nextUrl links forward with no known
+// end -- the UI shows a running count instead of a fraction in that
+// case.
+export interface OfflineState {
+  status: "downloading" | "paused" | "done" | "error";
+  done: number;
+  total: number | null;
+  updatedAt: number;
+  error?: string;
+}
+
 export interface BookRecord {
   id: string;
   title: string;
@@ -12,15 +30,26 @@ export interface BookRecord {
   favorite: boolean;
   addedAt: number;
   updatedAt: number;
-  // Previously-visited chapter URLs for this book, oldest first, capped
-  // at MAX_HISTORY entries -- lets "Back" return to where you actually
-  // came from (auto-advance, a TOC jump, a fresh shared link) rather
-  // than wherever the site's own "previous chapter" link happens to
-  // point, which can disagree with reading order or be missing entirely.
-  history: string[];
+  // Previously-visited chapters for this book, oldest first, capped at
+  // MAX_HISTORY entries -- lets "Back" return to where you actually came
+  // from (auto-advance, a TOC jump, a fresh shared link) rather than
+  // wherever the site's own "previous chapter" link happens to point,
+  // and lets the library show a few recent chapters to jump back into
+  // directly. Titles are kept alongside the URL purely so the library
+  // can display something readable without re-fetching each one.
+  history: HistoryEntry[];
+  offline?: OfflineState;
 }
 
-const MAX_HISTORY = 10;
+const MAX_HISTORY = 5;
+
+// Records saved before `history` held {url,title} objects just have
+// plain strings in it -- fill in the URL itself as a placeholder title
+// rather than crashing or silently dropping them.
+function normalizeHistory(raw: unknown): HistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => (typeof entry === "string" ? { url: entry, title: entry } : entry));
+}
 
 export interface TtsSettings {
   rate: number;
@@ -34,6 +63,18 @@ export interface TtsSettings {
   keepScreenOn: boolean;
 }
 
+// A chapter fetched either by explicitly preloading a book (lib/offline.ts)
+// or just by reading it normally -- either way it's cached here, keyed by
+// its own normalized URL, so loadChapter() can serve it without the
+// network (and so a preload can resume after being interrupted without
+// re-fetching what it already has).
+export interface CachedChapter {
+  url: string;
+  bookId: string;
+  data: ChapterData;
+  cachedAt: number;
+}
+
 interface ReaderDB extends DBSchema {
   books: {
     key: string;
@@ -44,17 +85,30 @@ interface ReaderDB extends DBSchema {
     key: string;
     value: unknown;
   };
+  chapterCache: {
+    key: string;
+    value: CachedChapter;
+    indexes: { bookId: string };
+  };
 }
+
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<ReaderDB>> | null = null;
 
 function getDb(): Promise<IDBPDatabase<ReaderDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<ReaderDB>("wuxia-tts-reader", 1, {
-      upgrade(db) {
-        const books = db.createObjectStore("books", { keyPath: "id" });
-        books.createIndex("updatedAt", "updatedAt");
-        db.createObjectStore("settings");
+    dbPromise = openDB<ReaderDB>("wuxia-tts-reader", DB_VERSION, {
+      upgrade(db, oldVersion) {
+        if (oldVersion < 1) {
+          const books = db.createObjectStore("books", { keyPath: "id" });
+          books.createIndex("updatedAt", "updatedAt");
+          db.createObjectStore("settings");
+        }
+        if (oldVersion < 2) {
+          const cache = db.createObjectStore("chapterCache", { keyPath: "url" });
+          cache.createIndex("bookId", "bookId");
+        }
       },
     });
   }
@@ -117,7 +171,8 @@ export async function upsertBookFromChapter(chapter: ChapterData): Promise<BookR
     favorite: existing?.favorite ?? false,
     addedAt: existing?.addedAt ?? now,
     updatedAt: now,
-    history: existing?.history ?? [],
+    history: normalizeHistory(existing?.history),
+    offline: existing?.offline,
   };
   await db.put("books", record);
   return record;
@@ -148,7 +203,7 @@ export async function updateBookPosition(
   const db = await getDb();
   const existing = await db.get("books", bookId);
   if (!existing) return undefined;
-  const history = existing.history ?? [];
+  const history = normalizeHistory(existing.history);
   let nextHistory = history;
   if (opts.isBack) {
     // The last entry is where we're stepping back TO -- drop it instead
@@ -157,7 +212,9 @@ export async function updateBookPosition(
     // re-adds this chapter to history like any other navigation would.
     nextHistory = history.slice(0, -1);
   } else if (existing.currentUrl && existing.currentUrl !== chapterUrl) {
-    nextHistory = [...history, existing.currentUrl].slice(-MAX_HISTORY);
+    nextHistory = [...history, { url: existing.currentUrl, title: existing.currentTitle }].slice(
+      -MAX_HISTORY,
+    );
   }
   const record: BookRecord = {
     ...existing,
@@ -170,14 +227,25 @@ export async function updateBookPosition(
   return record;
 }
 
+// normalizeHistory() above only runs on the *write* paths -- a record
+// written before `history` held {url,title} objects and never written
+// again since (no chapter read, no position update) would otherwise come
+// back from a plain read with raw strings still in it. Applied here so
+// every read sees the same shape regardless of when the record last got
+// written.
+function normalizeBook(book: BookRecord): BookRecord {
+  return { ...book, history: normalizeHistory(book.history) };
+}
+
 export async function getBook(id: string): Promise<BookRecord | undefined> {
   const db = await getDb();
-  return db.get("books", id);
+  const book = await db.get("books", id);
+  return book && normalizeBook(book);
 }
 
 export async function listBooks(): Promise<BookRecord[]> {
   const db = await getDb();
-  const all = await db.getAllFromIndex("books", "updatedAt");
+  const all = (await db.getAllFromIndex("books", "updatedAt")).map(normalizeBook);
   all.reverse(); // most recently read first
   // Favorites float to the top (still most-recent-first within each group).
   // Records saved before the favorite field existed won't have it at all.
@@ -185,9 +253,68 @@ export async function listBooks(): Promise<BookRecord[]> {
   return all;
 }
 
+// Unlike listBooks(), doesn't let favorites float to the top -- this is
+// specifically "what was actually last read" (for resuming on a cold
+// launch), not "what to show first in the library".
+export async function getMostRecentlyReadBook(): Promise<BookRecord | undefined> {
+  const db = await getDb();
+  const all = await db.getAllFromIndex("books", "updatedAt");
+  const book = all[all.length - 1];
+  return book && normalizeBook(book);
+}
+
 export async function deleteBook(id: string): Promise<void> {
   const db = await getDb();
   await db.delete("books", id);
+  await clearCachedChapters(id);
+}
+
+// Saves a chapter's full extracted data for offline reading, whether it
+// got there via an explicit preload (lib/offline.ts) or just by being
+// read normally -- loadChapter() always checks here before going to the
+// network. Overwrites any previous cache entry for the same URL.
+export async function cacheChapter(bookId: string, data: ChapterData): Promise<void> {
+  const db = await getDb();
+  await db.put("chapterCache", {
+    url: normalizeKey(data.sourceUrl),
+    bookId,
+    data,
+    cachedAt: Date.now(),
+  });
+}
+
+export async function getCachedChapter(url: string): Promise<ChapterData | undefined> {
+  const db = await getDb();
+  const entry = await db.get("chapterCache", normalizeKey(url));
+  return entry?.data;
+}
+
+export async function countCachedChapters(bookId: string): Promise<number> {
+  const db = await getDb();
+  return db.countFromIndex("chapterCache", "bookId", bookId);
+}
+
+export async function clearCachedChapters(bookId: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction("chapterCache", "readwrite");
+  let cursor = await tx.store.index("bookId").openCursor(bookId);
+  while (cursor) {
+    await cursor.delete();
+    cursor = await cursor.continue();
+  }
+  await tx.done;
+}
+
+export async function setBookOfflineState(
+  bookId: string,
+  offline: OfflineState | undefined,
+): Promise<BookRecord | undefined> {
+  const db = await getDb();
+  const existing = await db.get("books", bookId);
+  if (!existing) return undefined;
+  const record: BookRecord = { ...existing, offline };
+  await db.put("books", record);
+  return record;
 }
 
 const DEFAULT_TTS_SETTINGS: TtsSettings = {
