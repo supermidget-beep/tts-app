@@ -14,6 +14,7 @@ export type PlaybackState = "idle" | "playing" | "paused" | "ended";
 interface Chunk {
   text: string;
   paragraphIndex: number;
+  words: number;
 }
 
 interface ChunkPayload {
@@ -74,7 +75,8 @@ function splitIntoChunks(paragraphs: string[], wordsPerChunk: number): Chunk[] {
   paragraphs.forEach((paragraph, paragraphIndex) => {
     const words = paragraph.split(/\s+/).filter(Boolean);
     for (let i = 0; i < words.length; i += wordsPerChunk) {
-      chunks.push({ text: words.slice(i, i + wordsPerChunk).join(" "), paragraphIndex });
+      const slice = words.slice(i, i + wordsPerChunk);
+      chunks.push({ text: slice.join(" "), paragraphIndex, words: slice.length });
     }
   });
   return chunks;
@@ -140,33 +142,26 @@ export class TtsController {
   private state: PlaybackState = "idle";
   private callbacks: TtsCallbacks;
   private lastReportedParagraph = -1;
-  // Maps an utterance id from the currently-submitted batch back to its
-  // index into `chunks`, for live per-word highlighting. Only ever has
-  // entries for a batch *this controller* submitted (submitBatch()
-  // below) -- a batch a native auto-advance queued on its own uses ids
-  // this map never saw, so highlighting simply resets to the chapter's
-  // start when that happens (see handleChapterAdvanced) rather than
-  // tracking it word-by-word; the chapter itself is still always right.
-  // Replaced wholesale on every submitBatch() call, so an event from a
-  // batch that's since been superseded (pause/stop/skip/rate-pitch-
-  // voice/wordsPerChunk change) simply won't be found here and is
-  // ignored -- no separate generation counter needed for that.
+  // Maps an utterance id from the current batch back to its index into
+  // `chunks`, for live highlighting. Filled by submitBatch() for chunks
+  // this controller queued, and from chapterAdvanced's chunkIds for a
+  // chapter native code queued on its own. Replaced wholesale whenever
+  // the batch changes, so an event from a superseded batch (pause/stop/
+  // skip/setting change) isn't found here and is ignored.
   private idToChunkIndex = new Map<string, number>();
-  // Advances the highlight on a timer, estimated from each chunk's word
-  // count and the current rate, instead of relying solely on
-  // utteranceStart/utteranceDone. Those fire reliably enough for the
-  // *last* utterance in a batch (auto-advance depends on it), but on
-  // some devices/engines they simply don't fire for every utterance in
-  // between when dozens or hundreds are queued at once via QUEUE_ADD --
-  // which is what "highlighting freezes on the first line" turned out to
-  // still be even after preferring onDone over onStart (see
-  // advanceToChunk below). A locally-estimated timer can't be silently
-  // skipped by the engine the way a callback can, so it keeps the
-  // highlight moving regardless of what the engine actually calls; any
-  // real callback that *does* arrive still corrects/re-anchors it
-  // immediately (see advanceToChunk), so this is a lower bound on
-  // accuracy, not a replacement for it.
+  // Highlighting has two sources. The engine's own utteranceStart/
+  // utteranceDone events are the truth whenever they arrive. Some
+  // engines skip them for chunks in the middle of a long batch, though,
+  // so a timer, estimated from each chunk's word count and the
+  // current rate, keeps the highlight moving through any gap. Each real
+  // event re-anchors the timer and may pull back a guess that ran
+  // ahead, and the gaps between real events calibrate the estimate to
+  // this voice's actual pace.
   private chunkTimer: ReturnType<typeof setTimeout> | null = null;
+  private confirmedIndex = -1;
+  private confirmedAt = 0;
+  // ~170 words per minute at rate 1 until real events say otherwise.
+  private msPerWordAtRate1 = 60000 / 170;
 
   constructor(rate: number, pitch: number, wordsPerChunk: number, callbacks: TtsCallbacks = {}) {
     this.rate = rate;
@@ -296,6 +291,7 @@ export class TtsController {
   private interrupt() {
     this.idToChunkIndex = new Map();
     this.clearChunkTimer();
+    this.resetTracking();
     void NativeTts.stop();
   }
 
@@ -334,6 +330,7 @@ export class TtsController {
       return { id, text: chunk.text };
     });
     this.idToChunkIndex = map;
+    this.resetTracking();
     this.reportParagraph();
     this.scheduleChunkTimer();
     NativeTts.speakChunks({
@@ -355,69 +352,74 @@ export class TtsController {
     }
   }
 
-  // ~170 wpm is an ordinary speaking pace; TTS engines land close to
-  // that at their own default rate. Scaled by `this.rate` (the same
-  // multiplier handed to the engine) and floored so a very high rate or
-  // a one-word chunk can't produce a near-zero timer.
-  private estimateChunkDurationMs(idx: number): number {
-    const chunk = this.chunks[idx];
-    const wordCount = chunk ? chunk.text.split(/\s+/).filter(Boolean).length : 1;
-    const msPerWordAtRate1 = 60000 / 170;
-    return Math.max(120, (wordCount * msPerWordAtRate1) / this.rate);
+  private resetTracking() {
+    this.confirmedIndex = -1;
+    this.confirmedAt = 0;
   }
 
-  // Re-arms a timer that advances the highlight on its own, estimated
-  // from chunk length and rate -- see the chunkTimer field comment for
-  // why this exists alongside (not instead of) the engine's own
-  // callbacks. Called on every actual advance (whether from the timer
-  // itself or a real callback) so it's always counting from the chunk
-  // that's actually current, not drifting further out of sync the longer
-  // playback runs.
+  // Floored so a very high rate or a one-word chunk can't produce a
+  // near-zero timer.
+  private estimateChunkDurationMs(idx: number): number {
+    const words = this.chunks[idx]?.words ?? 1;
+    return Math.max(120, (words * this.msPerWordAtRate1) / this.rate);
+  }
+
+  // Counts from whichever chunk is current right now, so the guess never
+  // drifts more than one chunk past the last thing that actually moved
+  // it. While the engine is actively reporting progress it gets extra
+  // slack before the timer steps in, which keeps a slightly-fast estimate
+  // from visibly racing ahead and snapping back; once it has gone quiet
+  // the timer runs at the plain estimate.
   private scheduleChunkTimer() {
     this.clearChunkTimer();
     if (this.state !== "playing" || this.chunkIndex >= this.chunks.length - 1) return;
+    const estimate = this.estimateChunkDurationMs(this.chunkIndex);
+    const engineActive = this.confirmedIndex >= 0 && Date.now() - this.confirmedAt < estimate * 3;
     this.chunkTimer = setTimeout(() => {
-      this.advanceToChunk(this.chunkIndex + 1);
-    }, this.estimateChunkDurationMs(this.chunkIndex));
-  }
-
-  // Moves the highlight to `idx` as long as that's actually further
-  // along than where it already is. Never rewinds: utteranceStart,
-  // utteranceDone, and the local timer can all call this for the same
-  // chunks from different (and not perfectly ordered) sources, and any
-  // one of them going backwards would show the highlight jumping back a
-  // line it had already moved past.
-  private advanceToChunk(idx: number) {
-    if (idx > this.chunkIndex) {
-      this.chunkIndex = idx;
+      this.chunkTimer = null;
+      this.chunkIndex += 1;
       this.reportParagraph();
       this.scheduleChunkTimer();
+    }, estimate * (engineActive ? 1.5 : 1));
+  }
+
+  // A real position from the engine. Events can arrive late or out of
+  // order (start and done for neighbouring chunks race), so anything
+  // behind the furthest real position already seen is ignored -- but a
+  // real position does override the timer's guess in either direction.
+  private confirmChunk(idx: number) {
+    if (idx < this.confirmedIndex) return;
+    const now = Date.now();
+    if (this.confirmedIndex >= 0 && idx > this.confirmedIndex) {
+      let words = 0;
+      for (let i = this.confirmedIndex; i < idx; i++) words += this.chunks[i]?.words ?? 0;
+      const elapsed = now - this.confirmedAt;
+      if (words > 0 && elapsed > 100 && elapsed < 30000) {
+        const sample = (elapsed / words) * this.rate;
+        this.msPerWordAtRate1 = Math.min(1000, Math.max(150, this.msPerWordAtRate1 * 0.8 + sample * 0.2));
+      }
     }
+    if (idx > this.confirmedIndex) {
+      this.confirmedIndex = idx;
+      this.confirmedAt = now;
+    }
+    if (idx !== this.chunkIndex) {
+      this.chunkIndex = idx;
+      this.reportParagraph();
+    }
+    this.scheduleChunkTimer();
   }
 
   private handleUtteranceStart(id: string) {
     const idx = this.idToChunkIndex.get(id);
-    // Not found either because it's from a batch this controller has
-    // since moved on from, or because it's a chunk a native auto-
-    // advance queued on its own (see the class comment on
-    // idToChunkIndex) -- either way, nothing to highlight.
     if (idx === undefined) return;
-    this.advanceToChunk(idx);
+    this.confirmChunk(idx);
   }
 
-  // Some TTS engines don't reliably call onStart for every queued
-  // utterance (the same kind of per-device/per-engine flakiness that
-  // took nine fixes to get word-dropping sorted out, see the comment
-  // above splitIntoChunks) -- utteranceStart alone can silently stop
-  // firing partway through a chapter, which is what "highlighting
-  // freezes on the first line" actually was. onDone has always been
-  // reliable (auto-advance itself depends on it), so advancing the
-  // highlight to the *next* chunk here too, whenever this one's id is
-  // recognized, keeps it moving even if utteranceStart drops out.
   private handleUtteranceDone(id: string) {
     const idx = this.idToChunkIndex.get(id);
     if (idx === undefined) return;
-    this.advanceToChunk(Math.min(idx + 1, this.chunks.length - 1));
+    this.confirmChunk(Math.min(idx + 1, this.chunks.length - 1));
   }
 
   private handleUtteranceError(id: string, message: string | undefined) {
@@ -429,20 +431,27 @@ export class TtsController {
   // (queued right behind whatever was playing before, no gap) by the
   // time this fires -- this just syncs this controller's own
   // bookkeeping to match, plus notifies the caller (Reader.tsx) so it
-  // can update UI/history/storage. Resets per-word highlighting to this
-  // chapter's start rather than trying to track it live -- see the class
-  // comment on idToChunkIndex.
-  private handleChapterAdvanced(data: ChapterData) {
-    this.paragraphs = data.paragraphs;
-    this.nextUrl = data.nextUrl;
-    this.chunks = splitIntoChunks(data.paragraphs, this.wordsPerChunk);
+  // can update UI/history/storage. chunkIds are the ids native gave this
+  // chapter's chunks, in order; both sides chunk the text identically,
+  // so they map one-to-one onto `chunks` and highlighting keeps tracking
+  // the engine's events. If the counts ever disagree, the timer alone
+  // carries the highlight for this chapter.
+  private handleChapterAdvanced(data: ChapterData & { chunkIds?: string[] }) {
+    const { chunkIds, ...chapter } = data;
+    this.paragraphs = chapter.paragraphs;
+    this.nextUrl = chapter.nextUrl;
+    this.chunks = splitIntoChunks(chapter.paragraphs, this.wordsPerChunk);
     this.chunkIndex = 0;
     this.idToChunkIndex = new Map();
+    if (chunkIds && chunkIds.length === this.chunks.length) {
+      chunkIds.forEach((id, i) => this.idToChunkIndex.set(id, i));
+    }
+    this.resetTracking();
     this.lastReportedParagraph = -1;
     if (this.state !== "playing") this.setState("playing");
     this.reportParagraph();
     this.scheduleChunkTimer();
-    this.callbacks.onChapterAdvanced?.(data);
+    this.callbacks.onChapterAdvanced?.(chapter);
   }
 
   // There's truly nothing left to play -- the chapter that just

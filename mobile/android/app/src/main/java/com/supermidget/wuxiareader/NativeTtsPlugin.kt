@@ -83,13 +83,10 @@ private const val DEFAULT_WORDS_PER_CHUNK = 5
 // chapter of a session) just falls back to fetching fresh, exactly as
 // before.
 //
-// One upshot: per-word highlighting only
-// tracks chunks a speakChunks() call from JS itself queued -- chunks
-// queued by a native auto-advance use their own ids, so the chapter
-// *changing* is always correct, but live word-by-word highlighting
-// resets to the start of the new chapter until the next time the user
-// interacts with playback (skip/jump) rather than following every word
-// -- a cosmetic trade-off, not a playback one.
+// Chunks queued by a native auto-advance get their own ids, generated
+// here; chapterAdvanced carries them (chunkIds) so JS can keep
+// highlighting in step with them exactly as it does for chunks it
+// queued itself.
 @CapacitorPlugin(name = "NativeTts")
 class NativeTtsPlugin : Plugin() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -260,11 +257,18 @@ class NativeTtsPlugin : Plugin() {
     }
 
     // Ported from splitIntoChunks() in tts.ts, so a natively-extracted
-    // chapter gets chunked exactly the same way a JS-extracted one does.
+    // chapter gets chunked exactly the same way a JS-extracted one does --
+    // JS relies on that to map this chapter's chunk ids (sent with
+    // chapterAdvanced) onto its own chunk list for highlighting. Java's
+    // plain \s is ASCII-only, so the class below spells out JS's \s
+    // instead; otherwise a non-breaking space (common in scraped novel
+    // text) splits words in JS but not here and the counts disagree.
+    private val whitespace = Regex("[\\t\\n\\u000B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]+")
+
     private fun splitIntoChunks(paragraphs: List<String>, wordsPerChunk: Int): List<String> {
         val chunks = mutableListOf<String>()
         for (paragraph in paragraphs) {
-            val words = paragraph.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val words = paragraph.split(whitespace).filter { it.isNotEmpty() }
             var i = 0
             while (i < words.size) {
                 chunks.add(words.subList(i, minOf(i + wordsPerChunk, words.size)).joinToString(" "))
@@ -331,6 +335,13 @@ class NativeTtsPlugin : Plugin() {
             pendingNextUrl = result.getString("nextUrl")
             lastUtteranceId = chunks.last().first
             Log.i(LOG_TAG, "AUTO_ADVANCED url=$url newPendingNextUrl=$pendingNextUrl newLastUtteranceId=$lastUtteranceId")
+            // Lets JS map this chapter's utteranceStart/utteranceDone
+            // events back to its own chunks, so highlighting keeps
+            // following along after an auto-advance instead of sitting
+            // on the first paragraph for the whole chapter.
+            val chunkIds = JSArray()
+            chunks.forEach { chunkIds.put(it.first) }
+            result.put("chunkIds", chunkIds)
             notifyListeners("chapterAdvanced", result)
             prefetchNext(pendingNextUrl)
         } catch (e: Throwable) {
