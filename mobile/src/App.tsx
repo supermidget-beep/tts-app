@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { HashRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { Library } from "./pages/Library";
 import { Reader } from "./pages/Reader";
@@ -14,9 +14,19 @@ import { getMostRecentlyReadBook } from "./lib/storage";
 // renders nothing itself.
 function ShareBridge() {
   const navigate = useNavigate();
+  // useNavigate() hands back a new function every time the route's
+  // pathname changes, so depending on it directly re-ran the boot logic
+  // below (including "resume the last book") on every page change --
+  // which is why tapping Library bounced straight back into a chapter.
+  // Read it through a ref instead so the effect runs once per launch.
+  const navigateRef = useRef(navigate);
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
 
   useEffect(() => {
     let cancelled = false;
+    const navigate = (to: string) => navigateRef.current(to);
 
     // `t` makes each link a fresh request, so tapping a link for the
     // chapter that's already open still reloads it (and starts playing,
@@ -51,7 +61,10 @@ function ShareBridge() {
       // without being asked would be a worse surprise than landing on
       // the library.
       const book = await getMostRecentlyReadBook();
-      if (!cancelled && book) {
+      // Only if the user is still on the library screen the app opened
+      // on -- never yank them out of somewhere they've already gone.
+      const onLanding = window.location.hash.replace(/^#/, "").split("?")[0] || "/";
+      if (!cancelled && book && onLanding === "/") {
         navigate(`/reader?url=${encodeURIComponent(book.currentUrl)}`);
       }
     });
@@ -60,7 +73,7 @@ function ShareBridge() {
       cancelled = true;
       unsubscribe();
     };
-  }, [navigate]);
+  }, []);
 
   return null;
 }
